@@ -16,6 +16,13 @@ const PLAY_TIMEOUT_MS = 15000;
 const PLAY_TIMEOUT_PER_CHAR_MS = 250;
 const READING_PROGRESS_KEY = 'd3s_dictation_reading_progress';
 
+// P1（两段式竞速）：阶段2播放竞速超时估算——按 MP3 时长上界（64kbps≈8KB/s）折算 + 10s 裕量。
+// TTS 实际输出约 128kbps（16KB/s），按 8KB/s 折算相当于约 2 倍时长裕量，宁可宽松不误杀正常播放。
+const estimatePlayTimeoutMs = (blob: Blob): number => {
+  const estimatedMs = (blob.size / 8000) * 1000;
+  return Math.max(PLAY_TIMEOUT_MS, estimatedMs + 10000);
+};
+
 // 纯延迟：不受 iOS 后台定时器节流影响（setTimeout 在后台的最小间隔 ~1s，不会像 waitVisible 那样阻塞 3s+）
 const waitDelay = (ms: number): Promise<void> =>
   new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -97,6 +104,10 @@ export const useDictationReading = (
   const preloadGenRef = useRef(0);
   const goToPrevRef = useRef<(() => void) | null>(null);
   const goToNextRef = useRef<(() => void) | null>(null);
+  // P0②：MediaSession 暂停/停止统一走正式 stopReading（存进度、停静音保活、setState 同步 UI）
+  const stopReadingRef = useRef<(() => void) | null>(null);
+  // P0②：循环实时维护的当前句下标（state 渲染可能滞后一帧，进度保存须用实时值）
+  const currentIdxRef = useRef(0);
 
   useEffect(() => {
     sentencesRef.current = sentences;
@@ -147,63 +158,100 @@ export const useDictationReading = (
   ): Promise<boolean> => {
     if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
 
-    const doPlay = async (): Promise<boolean> => {
-      if (cachedBlob) {
-        try {
-          await continuousAudioPlayer.playBlob(cachedBlob);
-          if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-          return true;
-        } catch (err) {
-          if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-          console.warn('🔊 [默写朗读] playBlob 失败:', err instanceof Error ? err.message : String(err));
-          return false;
-        }
-      }
-
-      try {
-        const blob = await geminiService.fetchAudioBlob(sentence.english);
-        if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-
-        if (blob) {
-          await continuousAudioPlayer.playBlob(blob);
-          if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-          return true;
-        }
-
-        geminiService.startSpeechSynthesisKeepAlive();
-        const result = await geminiService.speak(sentence.english, false);
-        if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-        if (!result.success) {
-          console.warn(`🔊 [默写朗读] 播放失败: ${result.error}`);
-          return false;
-        }
-        return true;
-      } catch (err) {
-        if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-        console.warn('🔊 [默写朗读] 播放异常:', err instanceof Error ? err.message : String(err));
-
-        if (continuousAudioPlayer.isActivated()) {
+    // P1（两段式竞速）：原版用单一 race（max(15s, 字符数×250ms)）罩住「取音频+播放+speak」全程，
+    // 弱网下取音频的耗时会吃掉播放预算，把正常播放中的音频拦腰强停。
+    // 现拆为：阶段1 取音频 15s → 阶段2 播放按 blob 时长上界+10s → speak 兜底保留原公式。
+    const doSpeakFallback = async (): Promise<boolean> => {
+      const speakTimeoutMs = Math.max(PLAY_TIMEOUT_MS, sentence.english.length * PLAY_TIMEOUT_PER_CHAR_MS);
+      let speakSettled = false;
+      const speakResult = await Promise.race([
+        (async () => {
           try {
             geminiService.startSpeechSynthesisKeepAlive();
-            const fallbackResult = await geminiService.speak(sentence.english, false);
-            if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
-            return fallbackResult.success;
+            const result = await geminiService.speak(sentence.english, false);
+            speakSettled = true;
+            return result.success;
           } catch {
+            speakSettled = true;
             return false;
           }
+        })(),
+        new Promise<boolean>(resolve => setTimeout(() => {
+          if (!speakSettled) {
+            console.warn(`🔊 [默写朗读] 竞速超时（speak 兜底 ${speakTimeoutMs}ms），按失败处理`);
+            resolve(false);
+          }
+        }, speakTimeoutMs)),
+      ]);
+      if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
+      if (!speakResult) {
+        geminiService.stop();
+        continuousAudioPlayer.stop();
+      }
+      return speakResult;
+    };
+
+    const doPlay = async (): Promise<boolean> => {
+      // ── 阶段1：取音频（15s 竞速；超时只放弃本次取回，不动任何播放）──
+      let blob: Blob | null = cachedBlob ?? null;
+      if (!blob) {
+        let fetchSettled = false;
+        const fetched = await Promise.race([
+          geminiService.fetchAudioBlob(sentence.english)
+            .then(b => { fetchSettled = true; return b; })
+            .catch(() => { fetchSettled = true; return null; }),
+          new Promise<null>(resolve => setTimeout(() => {
+            if (!fetchSettled) {
+              console.warn(`🔊 [默写朗读] 竞速超时（阶段1 取音频 ${PLAY_TIMEOUT_MS}ms），放弃本次取回`);
+              resolve(null);
+            }
+          }, PLAY_TIMEOUT_MS)),
+        ]);
+        if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
+        blob = fetched ?? null;
+      }
+
+      if (blob) {
+        // ── 阶段2：播放（按 blob 时长上界估算 + 10s 竞速；超时停播放器，按失败重试当前遍）──
+        const playTimeoutMs = estimatePlayTimeoutMs(blob);
+        let playSettled = false;
+        const playOutcome = await Promise.race([
+          continuousAudioPlayer.playBlob(blob)
+            .then(() => { playSettled = true; return 'done' as const; })
+            .catch((err: unknown) => {
+              playSettled = true;
+              if (isActiveRef.current && playGenerationRef.current === gen) {
+                console.warn('🔊 [默写朗读] playBlob 失败:', err instanceof Error ? err.message : String(err));
+              }
+              return 'error' as const;
+            }),
+          new Promise<'timeout'>(resolve => setTimeout(() => {
+            if (!playSettled) {
+              console.warn(`🔊 [默写朗读] 竞速超时（阶段2 播放 ${playTimeoutMs}ms），停止播放器`);
+              resolve('timeout');
+            }
+          }, playTimeoutMs)),
+        ]);
+        if (!isActiveRef.current || playGenerationRef.current !== gen) return false;
+        if (playOutcome === 'done') return true;
+        if (playOutcome === 'timeout') {
+          continuousAudioPlayer.stop();
+          return false;
+        }
+        // playBlob 抛错：保留原 catch 行为——播放器仍激活时降级 speak 兜底
+        if (continuousAudioPlayer.isActivated()) {
+          return await doSpeakFallback();
         }
         return false;
       }
+
+      // ── 无缓存音频：speak 兜底（原行为）──
+      return await doSpeakFallback();
     };
 
-    const timeoutMs = Math.max(PLAY_TIMEOUT_MS, sentence.english.length * PLAY_TIMEOUT_PER_CHAR_MS);
-    const timeoutPromise = new Promise<boolean>((resolve) => {
-      setTimeout(() => resolve(false), timeoutMs);
-    });
-
-    const result = await Promise.race([doPlay(), timeoutPromise]);
-
+    const result = await doPlay();
     if (!result) {
+      // 与原竞速超时兜底行为对齐：清理可能残留的播放
       geminiService.stop();
       continuousAudioPlayer.stop();
     }
@@ -262,12 +310,25 @@ export const useDictationReading = (
         if (!isActiveRef.current || playGenerationRef.current !== gen) return;
 
         const sentence = pool[i];
+        currentIdxRef.current = i;
         saveReadingProgress(sentence.id, i);
 
         mediaSessionService.updateMetadata(sentence.english);
         mediaSessionService.setActionHandlers({
-          onPause: () => { geminiService.stop(); continuousAudioPlayer.stop(); isActiveRef.current = false; },
-          onStop: () => { geminiService.stop(); continuousAudioPlayer.stop(); isActiveRef.current = false; },
+          // P0②：用户暂停/停止统一走正式 stopReading——存进度、停静音保活、setState 同步 UI。
+          // 旧版只置 isActiveRef 不 setState：UI 永久冻结在「朗读中」、静音保活残留、进度丢失。
+          onPause: () => {
+            console.log('🔊 [默写朗读] MediaSession onPause（用户暂停）→ 停止朗读并保存进度');
+            const stop = stopReadingRef.current;
+            if (stop) { stop(); }
+            else { isActiveRef.current = false; geminiService.stop(); continuousAudioPlayer.stop(); }
+          },
+          onStop: () => {
+            console.log('🔊 [默写朗读] MediaSession onStop（用户停止）→ 停止朗读并保存进度');
+            const stop = stopReadingRef.current;
+            if (stop) { stop(); }
+            else { isActiveRef.current = false; geminiService.stop(); continuousAudioPlayer.stop(); }
+          },
           onPrevTrack: () => { goToPrevRef.current?.(); },
           onNextTrack: () => { goToNextRef.current?.(); },
         });
@@ -279,16 +340,10 @@ export const useDictationReading = (
           errorMessage: null,
         }));
 
+        // P1：循环层取音频原先无任何超时兜底（弱网挂起会永久卡住整个循环）。
+        // playSentenceOnce 内部阶段1已有 15s 竞速取音频，这里只传预加载缓存，不再裸取。
         let audioBlob: Blob | null = preloadCacheRef.current.get(i) || null;
-
-        if (!audioBlob) {
-          try {
-            audioBlob = await geminiService.fetchAudioBlob(sentence.english);
-          } catch {
-            audioBlob = null;
-          }
-          if (!isActiveRef.current || playGenerationRef.current !== gen) return;
-        } else {
+        if (audioBlob) {
           console.log(`🔊 [默写朗读] 使用预加载缓存: 第 ${i + 1} 句`);
           preloadCacheRef.current.delete(i);
         }
@@ -316,6 +371,12 @@ export const useDictationReading = (
           if (!success) {
             consecutiveErrors++;
             if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+              // P1：跳句不再静默——StudyPage 朗读卡片渲染 errorMessage，下一句开始时自动清除
+              console.warn(`🔊 [默写朗读] 第 ${i + 1} 句连续 ${MAX_CONSECUTIVE_ERRORS} 次播放失败，跳到下一句`);
+              setState(prev => ({
+                ...prev,
+                errorMessage: `⚠️ 第 ${i + 1} 句连续 ${MAX_CONSECUTIVE_ERRORS} 次播放失败，已跳到下一句`,
+              }));
               break;
             }
             await waitDelay(500);
@@ -350,6 +411,20 @@ export const useDictationReading = (
       if (!isActiveRef.current || playGenerationRef.current !== gen) return;
     }
   }, [getReadingPool, playSentenceOnce, preloadNextSentences]);
+
+  // P2：runReadingLoop 是 fire-and-forget——循环体内任何未捕获异常都会让循环带着
+  // 未处理 rejection 静默死亡（isActive 卡 true、UI 冻结、保活残留）。
+  // 统一收口：异常时记录日志并走正式 stopReading 清理（存进度、停保活、同步 UI）。
+  const runReadingLoopSafe = useCallback((gen: number, fromIndex?: number) => {
+    runReadingLoop(gen, fromIndex).catch(err => {
+      console.error('🔊 [默写朗读] runReadingLoop 异常终止:', err instanceof Error ? err.message : String(err));
+      if (isActiveRef.current) {
+        const stop = stopReadingRef.current;
+        if (stop) { stop(); }
+        else { isActiveRef.current = false; geminiService.stop(); continuousAudioPlayer.stop(); }
+      }
+    });
+  }, [runReadingLoop]);
 
   const startReading = useCallback(() => {
     const pool = getReadingPool();
@@ -393,13 +468,15 @@ export const useDictationReading = (
     });
 
     startIdxRef.current = startIndex;
-    runReadingLoop(gen, startIndex);
-  }, [runReadingLoop, getReadingPool]);
+    currentIdxRef.current = startIndex;
+    runReadingLoopSafe(gen, startIndex);
+  }, [runReadingLoopSafe, getReadingPool]);
 
   const stopReading = useCallback(() => {
     if (isActiveRef.current) {
       const pool = getReadingPool();
-      const currentIdx = state.currentIndex;
+      // P0②：改用循环实时维护的当前句下标（state.currentIndex 可能滞后一帧）
+      const currentIdx = currentIdxRef.current;
       if (currentIdx >= 0 && currentIdx < pool.length) {
         saveReadingProgress(pool[currentIdx].id, currentIdx);
       }
@@ -422,7 +499,7 @@ export const useDictationReading = (
       isActive: false,
       currentRepeat: 0,
     }));
-  }, [state.currentIndex, getReadingPool]);
+  }, [getReadingPool]);
 
   const toggleReading = useCallback(() => {
     if (state.isActive) {
@@ -458,9 +535,9 @@ export const useDictationReading = (
     if (wasActive) {
       isActiveRef.current = true;
       const gen = ++playGenerationRef.current;
-      runReadingLoop(gen, newIdx);
+      runReadingLoopSafe(gen, newIdx);
     }
-  }, [state.isActive, state.currentIndex, getReadingPool, runReadingLoop]);
+  }, [state.isActive, state.currentIndex, getReadingPool, runReadingLoopSafe]);
 
   const goToNextSentence = useCallback(() => {
     if (!state.isActive) return;
@@ -488,14 +565,15 @@ export const useDictationReading = (
     if (wasActive) {
       isActiveRef.current = true;
       const gen = ++playGenerationRef.current;
-      runReadingLoop(gen, newIdx);
+      runReadingLoopSafe(gen, newIdx);
     }
-  }, [state.isActive, state.currentIndex, getReadingPool, runReadingLoop]);
+  }, [state.isActive, state.currentIndex, getReadingPool, runReadingLoopSafe]);
 
   useEffect(() => {
     goToPrevRef.current = goToPrevSentence;
     goToNextRef.current = goToNextSentence;
-  }, [goToPrevSentence, goToNextSentence]);
+    stopReadingRef.current = stopReading;
+  }, [goToPrevSentence, goToNextSentence, stopReading]);
 
   useEffect(() => {
     const currentGen = playGenerationRef.current;

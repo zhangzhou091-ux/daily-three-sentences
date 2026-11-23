@@ -140,6 +140,12 @@ class ContinuousAudioPlayer {
     this.active = false;
     this.recoveryRetryCount = 0;
 
+    // P2：settle 悬挂的 playBlob Promise（同 stop()，防 Promise 永久悬挂）
+    if (this.pendingPlayResolve) {
+      console.log('🔊 [连续播放器] deactivate(): settle 悬挂的 playBlob Promise');
+      this.pendingPlayResolve();
+    }
+
     if (this.visibilityHandler) {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
@@ -369,6 +375,13 @@ class ContinuousAudioPlayer {
     console.log(`🔊 [连续播放器] stop() 调用 | [active] ${this.active} | [代数] ${this.generation} | [recoveryRetryCount] ${this.recoveryRetryCount}`);
     this.recoveryRetryCount = 0;
     this.generation++;
+    // P2：settle 悬挂的 playBlob Promise——外部 stop() 后内部 120s 超时定时器因代数检查失效、
+    // ended 不再触发，Promise 将永久悬挂（闭包引用 audio 元素无法回收）。
+    // 按 prime 的既有模式 resolve 掉；调用方在 resolve 后有 isActive/代数守卫，不会误计遍数。
+    if (this.pendingPlayResolve) {
+      console.log('🔊 [连续播放器] stop(): settle 悬挂的 playBlob Promise');
+      this.pendingPlayResolve();
+    }
     try {
       this.audio.onpause = null;
       this.audio.pause();
@@ -518,14 +531,49 @@ class ContinuousAudioPlayer {
       return;
     }
 
-    // iOS 兜底：Blob URL 的 duration 经常是 NaN/Infinity（iOS Safari 已知行为），
-    // 此时上面的 duration 保护失效。如果 currentTime 已超过 0.5s，
-    // 保守判断为"自然结束前的暂停"（iOS 正常播放中极少无故暂停，大概率是即将结束），
-    // 跳过恢复避免末尾瞬态 play() 产生杂音。
-    // 第一句特殊：iOS 首次解析 Blob URL 时 duration 元数据可能尚未就绪（NaN），
-    // 这里是第一句杂音的主要来源。
+    // iOS 兜底（P0① 修复：恢复优先、二次判定）：
+    // Blob URL 的 duration 在 iOS Safari 经常是 NaN/Infinity（已知行为），上面的 duration 末尾保护失效。
+    // 旧版在 currentTime > 0.5 时直接判定「接近末尾」跳过恢复——但任何系统中断
+    // （来电/Siri/音频路由切换/通知）只要发生在播放 0.5 秒后就命中该启发式，
+    // 音频被留在暂停态，只能等外层竞速超时后整遍重读（15-20 秒静默）。
+    // 新版：先尝试恢复一次；300ms 内再次暂停且播放位置无推进，才判定为自然结束前的暂停。
+    // 末尾瞬态杂音（原跳过逻辑想规避的）改用 50ms 音量渐入压制。
     if (isIOS() && (!duration || !Number.isFinite(duration)) && currentTime > 0.5) {
-      console.log(`🔊 [连续播放器] iOS: duration 不可靠 (${duration}) 且 currentTime=${currentTime.toFixed(2)}s > 0.5s，判定为接近末尾，跳过恢复`);
+      const genAtIosPause = this.generation;
+      const posAtPause = currentTime;
+      this.recoveryRetryCount++;
+      console.log(`🔊 [连续播放器] iOS: duration 不可靠 (${duration})，恢复优先：先恢复一次再判定 | [位置] ${currentTime.toFixed(2)}s`);
+
+      // 50ms 音量渐入压制恢复瞬间的末尾瞬态
+      try { this.audio.volume = 0.3; } catch { /* ignore */ }
+      setTimeout(() => {
+        if (genAtIosPause === this.generation) {
+          try { this.audio.volume = 1.0; } catch { /* ignore */ }
+        }
+      }, 50);
+
+      this.audio.play().then(() => {
+        console.log('🔊 [连续播放器] iOS 恢复优先: play() 已接受，300ms 后二次判定');
+      }).catch((e) => {
+        console.warn(`🔊 [连续播放器] iOS 恢复优先: play() 失败 | [错误] ${e?.name}: ${e?.message}，转入常规恢复链`);
+        // 会话仍被系统占用（如来电进行中）：延迟后走常规恢复链重试
+        setTimeout(() => {
+          if (genAtIosPause === this.generation) this.handleAudioPause();
+        }, PAUSE_RECOVERY_DELAY_MS);
+      });
+
+      // 300ms 后二次判定：再次暂停且位置无推进 → 自然结束前的暂停，放弃恢复
+      setTimeout(() => {
+        if (genAtIosPause !== this.generation) return;
+        if (this.audio.ended) return; // 已自然结束，onended 已正常收尾
+        if (this.audio.paused && Math.abs(this.audio.currentTime - posAtPause) < 0.05) {
+          console.log(`🔊 [连续播放器] iOS 二次判定: 300ms 内再次暂停且位置无推进，判定为自然结束前的暂停，放弃恢复`);
+          try { this.audio.onpause = null; } catch { /* ignore */ }
+        } else {
+          this.recoveryRetryCount = 0;
+          console.log('🔊 [连续播放器] iOS 二次判定: 恢复成功，继续播放 ✅');
+        }
+      }, 300);
       return;
     }
 
