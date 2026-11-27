@@ -258,6 +258,38 @@ export const storageSentenceService = {
   },
 
   /**
+   * 生成成功后写入 'pending' 占位符（表示「已生成、尚未确认上传」），仅在字段为空时写入。
+   * 上传完成时 ttsCloudCacheService 会回写真实路径；若那时再用 updateSentence 整体覆盖，
+   * 真实路径会被 'pending' 抹掉并同步上云，其他设备从此找不到这条音频的登记。
+   * 已有真实路径或已是 'pending' 时不做任何写入。
+   */
+  markSentenceAudioPending: async (
+    id: string,
+    field: 'ttsAudioPathEl' | 'ttsAudioPathMm'
+  ): Promise<Sentence | null> => {
+    const all = await dbService.getAll();
+    const sentence = all.find(s => s.id === id);
+    if (!sentence) return null;
+    if (sentence[field]) return sentence;
+
+    const updated: Sentence = {
+      ...sentence,
+      [field]: 'pending',
+      updatedAt: Date.now(),
+    };
+
+    await dbService.put(updated);
+
+    if (supabaseService.isReady) {
+      await supabaseService.syncSentences([updated]).catch(err => {
+        console.warn('⚠️ 写入语音占位符后同步 Supabase 失败:', err instanceof Error ? err.message : String(err));
+      });
+    }
+
+    return updated;
+  },
+
+  /**
    * 清除词汇
    */
   clearVocabulary: async () => {

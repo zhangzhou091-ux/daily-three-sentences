@@ -281,6 +281,13 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
         sentence.english,
         isWeakNetwork() ? { skipFileVerify: true } : undefined
       );
+      // v3.1 第 5 项：手动生成是用户在场的人工动作——云端状态「无法确认」(网络异常 / 文件探测失败)
+      // 时明确阻止，而不是像旧版那样把「探测失败」当成「没有」而放行重复生成。
+      // iPhone 上没有 Network Information API，弱信号下必走这条分支。
+      if (guard.error) {
+        showToast('网络不佳，无法确认云端是否已有语音，请稍后重试', 'error');
+        return;
+      }
       if (guard.exists) {
         const existingEngine = guard.engine === 'elevenlabs' ? 'ElevenLabs' : 'MiniMax';
         showToast(`⛔ 云端已有 ${existingEngine} 语音，禁止重新生成`, 'error');
@@ -316,7 +323,8 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
 
       if (blob) {
         const field = engine === 'elevenlabs' ? 'ttsAudioPathEl' : 'ttsAudioPathMm';
-        await storageService.updateSentence(sentence.id, { [field]: 'pending' } as Partial<Sentence>).catch(() => {});
+        // 占位符只在字段为空时写入：上传可能已经完成并回写了真实路径，整体覆盖会把它抹掉
+        await storageService.markSentenceAudioPending(sentence.id, field).catch(() => {});
         showToast('🔊 语音生成成功', 'success');
         await onUpdate();
       } else {

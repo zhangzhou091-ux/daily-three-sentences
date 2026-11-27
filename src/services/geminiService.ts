@@ -13,8 +13,9 @@ import { edgeTtsService } from './edgeTtsService';
 import { storageService } from './storage';
 import { mediaSessionService } from './mediaSessionService';
 import { continuousAudioPlayer } from './continuousAudioPlayer';
-import { ttsCloudCacheService, escapeLikePattern } from './ttsCloudCacheService';
-import { dbService } from './dbService';
+import { ttsCloudCacheService } from './ttsCloudCacheService';
+import { lookupCloudAudioPaths, isRealAudioPath, generateHashAudioPath } from './cloudAudioPaths';
+import { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { cryptoService } from './cryptoService';
 import { supabaseService } from './supabaseService';
@@ -612,34 +613,11 @@ const tryUnifiedCacheFirst = async (
   } catch { /* ignore */ }
 
   try {
-    let cloudPathEl: string | null = null;
-    let cloudPathMm: string | null = null;
-
-    const sentence = await dbService.findByEnglish(trimmedText);
-    if (sentence) {
-      cloudPathEl = sentence.ttsAudioPathEl || null;
-      cloudPathMm = sentence.ttsAudioPathMm || null;
-    }
-
-    // 兜底：本地 DB 无路径时，直连 Supabase sentences 表查询
-    // 修复 5：补 username 过滤 + ilike 转义，堵 limit(1) 随机取到他人/旧的无路径行
-    if (!cloudPathEl && !cloudPathMm && supabaseService.client) {
-      try {
-        const userName = supabaseService.userName;
-        const base = supabaseService.client
-          .from('sentences')
-          .select('tts_audio_path_el, tts_audio_path_mm')
-          .ilike('english', escapeLikePattern(trimmedText))
-          .limit(1);
-        const { data } = userName
-          ? await base.eq('username', userName).single()
-          : await base.single();
-        if (data) {
-          cloudPathEl = data.tts_audio_path_el || null;
-          cloudPathMm = data.tts_audio_path_mm || null;
-        }
-      } catch { /* Supabase 查询失败，忽略 */ }
-    }
+    // 登记路径：本地 IndexedDB → 云端 sentences 表兜底（公共查询）。查询本身失败时这里不做补救，
+    // 由后面的播放守卫负责（守卫会按哈希路径再找一遍）。
+    const lookup = await lookupCloudAudioPaths(trimmedText);
+    const cloudPathEl = lookup.status === 'found' && isRealAudioPath(lookup.pathEl) ? lookup.pathEl : null;
+    const cloudPathMm = lookup.status === 'found' && isRealAudioPath(lookup.pathMm) ? lookup.pathMm : null;
 
     if (cloudPathEl) {
       try {
@@ -671,89 +649,302 @@ const tryUnifiedCacheFirst = async (
 
 /**
  * 修复 3：播放路径正向确认守卫——全部缓存未命中、即将调 TTS API 前的云端回收。
- * 只做正向确认：尽力取回云端已有音频；取不回一律放行生成（fail-open 收敛，绝不制造静音）。
- * - 元数据确认存在 → 尽力取回（SDK 重试 + public URL 直链兜底）→ 拿到即跳过 TTS API
- * - notFound（确定孤儿 404）→ 放行生成，顺带清除该句陈旧元数据（合法自愈）
- * - 网络错误 → 直链兜底重试一次 → 仍失败放行生成
- * - 元数据完全缺失 → 无从取回，直接放行（与现状一致）
+ *
+ * v3.1（第 3、4 项）后的统一不变量：
+ *   正向确认存在（元数据在手 + HEAD/Range 探测为 exists） ⇒ 永不生成，返回 blocked
+ *   确认不存在（404）                                     ⇒ 清陈旧元数据后放行（合法自愈）
+ *   无法确认（元数据缺失 / 探测 unknown）                 ⇒ 放行（fail-open，不制造静音）
+ *
+ * 取回流程（第 3 项·耐心下载）：10 秒硬预算内最多 3 轮「SDK → 直链」，轮间退避 500ms / 1500ms；
+ * 每次请求的超时 = 剩余预算（首轮首个请求，给「慢但在动」的下载留出完成时间）
+ *                    或 min(4s, 剩余预算)（其余请求，快速失败后的重试不被单个挂死请求吃光预算）。
+ * 预算耗尽即止，总时长严格 ≤ 10s + 存在性探测。
+ * 取回全部失败后才进入第 4 项的三态存在性探测。
+ *
+ * 返回：
+ * - { kind: 'blob', blob }    取回云端音频，调用方直接使用、不调 TTS API
+ * - { kind: 'blocked' }       云端确认已有音频但当前取不回，调用方不得调 TTS API
+ * - { kind: 'allow' }         放行（取不到依据，维持原行为）
  */
-const tryCloudRecoveryBeforeApi = async (
+type CloudRecoveryResult =
+  | { kind: 'blob'; blob: Blob }
+  | { kind: 'blocked' }
+  | { kind: 'allow' };
+
+/** registered：路径来自 sentences 表登记（404 时清登记）；否则是按哈希推算的路径（404 不清登记） */
+type CloudRecoveryCandidate = {
+  path: string;
+  engine: 'elevenlabs' | 'minimax';
+  registered: boolean;
+};
+
+/**
+ * 登记路径拿不到时的哈希候选：按当前设置的两个引擎音色各推算一条（与上传路径同一算法）。
+ * 同音色、同模型下能直接命中已上传的文件，不依赖 sentences 表的登记。
+ */
+const buildHashCandidates = async (
+  trimmedText: string,
+  settings: ReturnType<typeof storageService.getSettings>
+): Promise<CloudRecoveryCandidate[]> => {
+  const out: CloudRecoveryCandidate[] = [];
+  const ttsEngine: TTSEngine = settings.ttsEngine || 'elevenlabs';
+  try {
+    const elVoice = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
+    out.push({
+      path: generateHashAudioPath(trimmedText, elVoice, 'elevenlabs', getModelIdForEngine(ttsEngine)),
+      engine: 'elevenlabs',
+      registered: false,
+    });
+  } catch { /* ignore */ }
+  try {
+    // 与本文件其他位置一致：MiniMax 按需加载
+    const { minimaxTtsService } = await import('./minimaxTtsService');
+    const mmVoice = settings.minimaxVoiceId || minimaxTtsService.getDefaultVoiceId();
+    out.push({
+      path: generateHashAudioPath(trimmedText, mmVoice, 'minimax'),
+      engine: 'minimax',
+      registered: false,
+    });
+  } catch { /* ignore */ }
+  return out;
+};
+
+/** HEAD-blocked 时 speak 返回的 error 文案（页面层按此常量精确识别，不做模糊匹配）；文案单一出处见 ttsGuardMessages */
+export { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+
+/** 预取（下载版）单句取回结果，见 fetchCachedAudioOnly */
+export type CachedAudioLookupResult = 'hit' | 'no-cloud-audio' | 'download-failed';
+
+/** 耐心下载总预算：朗读链取音频阶段外层竞速为 15s，留 5s 余量 */
+const CLOUD_RECOVERY_BUDGET_MS = 10000;
+/** 最多 3 轮「SDK → 直链」；轮间退避 500ms / 1500ms（预算不足时提前结束） */
+const CLOUD_RECOVERY_BACKOFFS_MS = [500, 1500];
+/**
+ * 单次请求超时上限（首轮首个请求之后生效）。
+ * 渐进而非一律 4s：首个请求拿满剩余预算——「慢但在动」的下载重启只会丢进度，砍断三次等于误拦截；
+ * 其后的请求才用 min(本值, 剩余预算)，保证快速失败后的重试不被单个挂死请求吃光预算。
+ */
+const CLOUD_RECOVERY_ATTEMPT_TIMEOUT_MS = 4000;
+/** 第 4 项存在性探测的单次超时（独立于下载预算，在预算耗尽后才执行） */
+const CLOUD_EXISTENCE_PROBE_TIMEOUT_MS = 6000;
+/**
+ * 拦截记忆：HEAD 确认存在并拦截后，同一句在 TTL 内再次进入守卫时直接返回 blocked，
+ * 不再重复 6 次下载 + 探测。朗读链每句会连续重试 5 次（取音频 + speak 兜底各进守卫一次），
+ * 没有这层记忆，弱网下每句要空转约 1 分钟才跳句。网络恢复（online 事件）立即清空。
+ */
+const CLOUD_BLOCKED_MEMO_TTL_MS = 30000;
+const cloudBlockedMemo = new Map<string, number>();
+let cloudBlockedMemoListenerBound = false;
+
+const rememberCloudBlocked = (key: string): void => {
+  cloudBlockedMemo.set(key, Date.now() + CLOUD_BLOCKED_MEMO_TTL_MS);
+  if (!cloudBlockedMemoListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    cloudBlockedMemoListenerBound = true;
+    window.addEventListener('online', () => cloudBlockedMemo.clear());
+  }
+};
+
+/** 计费引擎才需要「禁止重复生成」；EdgeTTS / Web Speech 不耗额度，拦截它们只会白白制造静音 */
+const isBilledTtsEngine = (engine: TTSEngine): boolean =>
+  engine === 'elevenlabs' || engine === 'eleven_multilingual_v2' || engine === 'minimax';
+
+const waitMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * 带超时的信号：remainingMs ≤ 0 时给一个已中止的信号（请求立即失败，不会发出）。
+ * 请求正常结束后立即清定时器——不会在请求成功之后又误触发 abort。
+ */
+const runWithTimeoutSignal = async <T>(
+  remainingMs: number,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> => {
+  const controller = new AbortController();
+  if (remainingMs <= 0) {
+    controller.abort();
+    return run(controller.signal);
+  }
+  const timer = setTimeout(() => controller.abort(), remainingMs);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const ALLOW: CloudRecoveryResult = { kind: 'allow' };
+const BLOCKED: CloudRecoveryResult = { kind: 'blocked' };
+
+const runCloudRecoveryBeforeApi = async (
   text: string,
   settings: ReturnType<typeof storageService.getSettings>
-): Promise<Blob | null> => {
+): Promise<CloudRecoveryResult> => {
   const trimmedText = text.trim();
-  if (!trimmedText) return null;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
-  if (!supabaseService.client) return null;
+  if (!trimmedText) return ALLOW;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return ALLOW;
+  if (!supabaseService.client) return ALLOW;
 
   try {
-    // 元数据确认（本地 IndexedDB → 云端 sentences 表兜底直查，含修复 5 加固）
-    let cloudPathEl: string | null = null;
-    let cloudPathMm: string | null = null;
-
-    try {
-      const sentence = await dbService.findByEnglish(trimmedText);
-      if (sentence) {
-        cloudPathEl = sentence.ttsAudioPathEl || null;
-        cloudPathMm = sentence.ttsAudioPathMm || null;
+    // 拦截记忆命中：短期内已确认「存在但取不回」，直接拦截
+    const memoUntil = cloudBlockedMemo.get(trimmedText);
+    if (memoUntil !== undefined) {
+      if (memoUntil > Date.now()) {
+        console.warn(`🔊 [守卫] 拦截记忆命中（云端已有、短期内取不回），不调 TTS API | [文本] ${trimmedText.slice(0, 30)}`);
+        return BLOCKED;
       }
-    } catch { /* ignore */ }
-
-    if (!cloudPathEl && !cloudPathMm) {
-      try {
-        const userName = supabaseService.userName;
-        const base = supabaseService.client
-          .from('sentences')
-          .select('tts_audio_path_el, tts_audio_path_mm')
-          .ilike('english', escapeLikePattern(trimmedText))
-          .limit(1);
-        const { data } = userName
-          ? await base.eq('username', userName).single()
-          : await base.single();
-        if (data) {
-          cloudPathEl = data.tts_audio_path_el || null;
-          cloudPathMm = data.tts_audio_path_mm || null;
-        }
-      } catch { /* 网络层异常被吞 → fail-open 放行 */ }
+      cloudBlockedMemo.delete(trimmedText);
     }
 
+    // 元数据确认（本地 IndexedDB → 云端 sentences 表兜底直查，公共查询见 cloudAudioPaths）
+    const lookup = await lookupCloudAudioPaths(trimmedText);
+    const cloudPathEl = lookup.status === 'found' ? lookup.pathEl : null;
+    const cloudPathMm = lookup.status === 'found' ? lookup.pathMm : null;
+
     // 'pending' 为本地占位符，非真实存储路径，不参与回收
-    const isRealPath = (p: string | null): p is string => !!p && p !== 'pending';
-    const candidates: Array<{ path: string; engine: 'elevenlabs' | 'minimax' }> = [];
-    if (isRealPath(cloudPathEl)) candidates.push({ path: cloudPathEl, engine: 'elevenlabs' });
-    if (isRealPath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax' });
+    const candidates: CloudRecoveryCandidate[] = [];
+    if (isRealAudioPath(cloudPathEl)) candidates.push({ path: cloudPathEl, engine: 'elevenlabs', registered: true });
+    if (isRealAudioPath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax', registered: true });
 
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      // 登记路径拿不到时，按哈希路径再找一遍（不依赖 sentences 表的登记）：
+      // - unconfirmed：查询网络失败。弱网下单次查询失败很常见，不补救的话 10 秒耐心下载整段用不上；
+      //   换过音色时也只有登记路径能救回，而登记路径此时查不到。
+      // - 云端 / 本地登记为 'pending'：生成后的占位符，文件可能已上传但登记尚未回写。
+      const sawPending = cloudPathEl === 'pending' || cloudPathMm === 'pending';
+      if (lookup.status === 'unconfirmed' || sawPending) {
+        for (const candidate of await buildHashCandidates(trimmedText, settings)) {
+          if (!candidates.some(c => c.path === candidate.path)) candidates.push(candidate);
+        }
+      }
+      if (candidates.length === 0) return ALLOW;
+    }
 
-    for (const { path, engine } of candidates) {
-      const result = await ttsCloudCacheService.downloadByPathDetailed(path);
+    // ── 第 3 项：耐心下载（deadline 驱动，总预算 ≤ 10s）──
+    const deadline = Date.now() + CLOUD_RECOVERY_BUDGET_MS;
+    const remaining = () => deadline - Date.now();
+    // 已有定论的候选：确认孤儿（404，已清元数据）——不再参与后续轮次
+    const resolvedOrphan = new Set<string>();
+    let budgetExhausted = false;
+    let firstRequestTaken = false;
+    const attemptTimeout = (): number => {
+      if (!firstRequestTaken) {
+        firstRequestTaken = true;
+        return remaining();
+      }
+      return Math.min(CLOUD_RECOVERY_ATTEMPT_TIMEOUT_MS, remaining());
+    };
 
-      if ('blob' in result) {
-        console.log(`🔊 [守卫] 云端回收命中（跳过 TTS API） | [${engine}] | [路径] ${path}`);
-        syncToLocalCache(trimmedText, result.blob, engine, settings).catch(() => {});
-        return result.blob;
+    for (let round = 0; round <= CLOUD_RECOVERY_BACKOFFS_MS.length; round++) {
+      if (round > 0) {
+        const backoff = CLOUD_RECOVERY_BACKOFFS_MS[round - 1];
+        if (remaining() <= backoff) { budgetExhausted = true; break; }
+        await waitMs(backoff);
       }
 
-      if ('notFound' in result) {
-        // 404 = 文件确认不存在 = 重生成是合法自愈，放行并清掉陈旧元数据
-        console.warn(`🔊 [守卫] 确定孤儿（404），放行生成并清除陈旧元数据 | [路径] ${path}`);
-        await ttsCloudCacheService.clearSentenceAudioMetadata(trimmedText, engine).catch(() => {});
+        for (const { path, engine, registered } of candidates) {
+        if (resolvedOrphan.has(path)) continue;
+        if (remaining() <= 0) { budgetExhausted = true; break; }
+
+        const attempt = async (): Promise<{ blob: Blob } | 'notFound' | 'error'> => {
+          const sdk = await runWithTimeoutSignal(attemptTimeout(), signal =>
+            ttsCloudCacheService.downloadByPathDetailed(path, signal)
+          );
+          if ('blob' in sdk) return { blob: sdk.blob };
+          if ('notFound' in sdk) return 'notFound';
+
+          const directBlob = await runWithTimeoutSignal(attemptTimeout(), signal =>
+            ttsCloudCacheService.downloadViaPublicUrl(path, signal)
+          );
+          if (directBlob) return { blob: directBlob };
+          return 'error';
+        };
+
+        let outcome: { blob: Blob } | 'notFound' | 'error';
+        try {
+          outcome = await attempt();
+        } catch {
+          outcome = 'error';
+        }
+
+        if (typeof outcome === 'object') {
+          console.log(`🔊 [守卫] 云端回收命中（跳过 TTS API） | [${engine}] | [路径] ${path} | [轮次] ${round + 1}`);
+          syncToLocalCache(trimmedText, outcome.blob, engine, settings).catch(() => {});
+          return { kind: 'blob', blob: outcome.blob };
+        }
+
+        if (outcome === 'notFound') {
+          // 404 = 文件确认不存在 = 重生成是合法自愈
+          resolvedOrphan.add(path);
+          if (registered) {
+            // 登记路径 404 = 孤儿登记，清掉陈旧元数据
+            console.warn(`🔊 [守卫] 确定孤儿（404），放行生成并清除陈旧元数据 | [路径] ${path}`);
+            await ttsCloudCacheService.clearSentenceAudioMetadata(trimmedText, engine).catch(() => {});
+          } else {
+            // 哈希路径 404 只说明「当前音色下没有」；登记列里可能是别的音色下的有效路径，不能清
+            console.warn(`🔊 [守卫] 哈希路径确认不存在，不清登记 | [路径] ${path}`);
+          }
+        }
+        // 'error'（网络）→ 留在候选里，进入下一轮重试
+      }
+
+      if (resolvedOrphan.size === candidates.length) return ALLOW;
+      if (budgetExhausted) break;
+    }
+
+    const pending = candidates.filter(c => !resolvedOrphan.has(c.path));
+    if (pending.length === 0) return ALLOW;
+
+    // ── 第 4 项：HEAD-blocked——下载全部失败后做三态存在性探测 ──
+    console.warn(`🔊 [守卫] 云端音频耐心下载未成功（预算 ${CLOUD_RECOVERY_BUDGET_MS}ms），进入存在性探测 | [路径] ${pending.map(c => c.path).join(', ')}`);
+    for (const { path, engine, registered } of pending) {
+      const existence = await runWithTimeoutSignal(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, signal =>
+        ttsCloudCacheService.verifyFileExistsDetailed(path, signal)
+      ).catch(() => 'unknown' as const);
+
+      if (existence === 'exists') {
+        console.warn(`🔊 [守卫] 存在性探测确认云端已有音频，拦截生成（HEAD-blocked） | [引擎] ${engine} | [路径] ${path}`);
+        rememberCloudBlocked(trimmedText);
+        return BLOCKED;
+      }
+
+      if (existence === 'notFound') {
+        if (registered) {
+          console.warn(`🔊 [守卫] 探测确认孤儿（不存在），放行生成并清除陈旧元数据 | [路径] ${path}`);
+          await ttsCloudCacheService.clearSentenceAudioMetadata(trimmedText, engine).catch(() => {});
+        } else {
+          console.warn(`🔊 [守卫] 探测确认哈希路径不存在，不清登记 | [路径] ${path}`);
+        }
         continue;
       }
 
-      // 网络错误 → public URL 直链兜底再试一次
-      const directBlob = await ttsCloudCacheService.downloadViaPublicUrl(path);
-      if (directBlob) {
-        console.log(`🔊 [守卫] 直链重试命中（跳过 TTS API） | [${engine}] | [路径] ${path}`);
-        syncToLocalCache(trimmedText, directBlob, engine, settings).catch(() => {});
-        return directBlob;
-      }
-
-      console.warn(`🔊 [守卫] 云端取回失败（网络），放行生成 | [路径] ${path}`);
+      console.warn(`🔊 [守卫] 存在性无法确认（unknown），放行生成（fail-open） | [路径] ${path}`);
+      return ALLOW;
     }
+
+    return ALLOW;
   } catch { /* 整体 fail-open */ }
 
-  return null;
+  return ALLOW;
+};
+
+/**
+ * 同一句的并发守卫合并：朗读链 15s 竞速超时后会叠加一次 speak 兜底，同一句可能同时有两路
+ * 进入守卫。共享同一个进行中的 Promise，弱网下请求量减半，结论也必然一致。
+ */
+const inflightCloudRecovery = new Map<string, Promise<CloudRecoveryResult>>();
+
+const tryCloudRecoveryBeforeApi = (
+  text: string,
+  settings: ReturnType<typeof storageService.getSettings>
+): Promise<CloudRecoveryResult> => {
+  const key = text.trim();
+  const inflight = inflightCloudRecovery.get(key);
+  if (inflight) return inflight;
+
+  const task = runCloudRecoveryBeforeApi(text, settings).finally(() => {
+    inflightCloudRecovery.delete(key);
+  });
+  inflightCloudRecovery.set(key, task);
+  return task;
 };
 
 export const geminiService = {
@@ -772,12 +963,23 @@ export const geminiService = {
     const cacheResult = await tryUnifiedCacheFirst(text, loop, speechRate, settings, ttsEngine);
     if (cacheResult) return cacheResult;
 
-    // 修复 3：云端回收守卫——全部缓存未命中、调 TTS API 前的最后回收（正向确认，不拦截生成）
-    const recoveredBlob = await tryCloudRecoveryBeforeApi(text, settings);
-    if (recoveredBlob) {
-      const played = await playCachedBlob(recoveredBlob, loop, speechRate);
+    // 修复 3 + v3.1 第 3/4 项：云端回收守卫——
+    // 取回云端音频 → 直接播放、不调 API；确认存在但取不回 → 拦截（计费引擎）；无法确认 → 放行
+    const recovery = await tryCloudRecoveryBeforeApi(text, settings);
+    if (recovery.kind === 'blob') {
+      const played = await playCachedBlob(recovery.blob, loop, speechRate);
       if (played) return { success: true };
-      console.warn('🔊 [守卫] 回收音频播放失败，转入 API 路径');
+      // 下载成功 = 云端存在的正向证明。此时调合成接口属于「云端已有仍重新生成」：
+      // 音频环境异常（iOS 中断等）下，每次重试都会消耗一次额度，且新生成的音频同样播不出。
+      // 免费引擎不拦——拦截它们只会制造静音，与 HEAD-blocked 的计费引擎口径一致。
+      if (isBilledTtsEngine(ttsEngine)) {
+        console.warn(`🔊 [守卫] 回收音频播放失败，云端已确认存在，不调合成接口 | ${CLOUD_AUDIO_PLAY_FAILED_ERROR}`);
+        return { success: false, error: CLOUD_AUDIO_PLAY_FAILED_ERROR };
+      }
+      console.warn('🔊 [守卫] 回收音频播放失败，免费引擎转入 API 路径');
+    } else if (recovery.kind === 'blocked' && isBilledTtsEngine(ttsEngine)) {
+      console.warn(`🔊 [守卫] 拦截生成 | ${CLOUD_AUDIO_BLOCKED_ERROR}`);
+      return { success: false, error: CLOUD_AUDIO_BLOCKED_ERROR };
     }
 
     const tryElevenLabs = async (): Promise<SpeakResult> => {
@@ -1021,40 +1223,19 @@ export const geminiService = {
     try {
       const { minimaxTtsService } = await import('./minimaxTtsService');
 
-      const [elFuzzy, mmFuzzy, cloudSentence] = await Promise.all([
+      const [elFuzzy, mmFuzzy] = await Promise.all([
         elevenLabsCacheService.findByText(trimmedText).catch(() => null),
         minimaxTtsService.findByText(trimmedText).catch(() => null),
-        dbService.findByEnglish(trimmedText).catch(() => null),
       ]);
       if (elFuzzy) { console.log(`🔊 [fetchBlob] ElevenLabs 本地模糊命中`); return elFuzzy; }
       if (mmFuzzy) { console.log(`🔊 [fetchBlob] MiniMax 本地模糊命中`); return mmFuzzy; }
-      let cloudPathEl: string | null = null;
-      let cloudPathMm: string | null = null;
 
-      if (cloudSentence) {
-        cloudPathEl = cloudSentence.ttsAudioPathEl || null;
-        cloudPathMm = cloudSentence.ttsAudioPathMm || null;
-      }
-
-      // 兜底：本地 DB 无路径时，直连 Supabase sentences 表查询
-      // 修复 5：补 username 过滤 + ilike 转义，堵 limit(1) 随机取到他人/旧的无路径行
-      if (!cloudPathEl && !cloudPathMm && supabaseService.client) {
-        try {
-          const userName = supabaseService.userName;
-          const base = supabaseService.client
-            .from('sentences')
-            .select('tts_audio_path_el, tts_audio_path_mm')
-            .ilike('english', escapeLikePattern(trimmedText))
-            .limit(1);
-          const { data } = userName
-            ? await base.eq('username', userName).single()
-            : await base.single();
-          if (data) {
-            cloudPathEl = data.tts_audio_path_el || null;
-            cloudPathMm = data.tts_audio_path_mm || null;
-          }
-        } catch { /* Supabase 查询失败，忽略 */ }
-      }
+      // 登记路径：本地 IndexedDB → 云端 sentences 表兜底（公共查询）。
+      // 这里是 tryUnifiedCacheFirst 之后的第二次按路径下载；查询失败或登记为 'pending' 的补救
+      // 由下面的播放守卫完成（守卫会按哈希路径再找一遍）。
+      const lookup = await lookupCloudAudioPaths(trimmedText);
+      const cloudPathEl = lookup.status === 'found' && isRealAudioPath(lookup.pathEl) ? lookup.pathEl : null;
+      const cloudPathMm = lookup.status === 'found' && isRealAudioPath(lookup.pathMm) ? lookup.pathMm : null;
 
       if (cloudPathEl) {
         try {
@@ -1078,11 +1259,16 @@ export const geminiService = {
       }
     } catch { /* ignore */ }
 
-    // 修复 3：云端回收守卫——全部缓存未命中、调 TTS API 前的最后回收（正向确认，不拦截生成）
-    const recoveredBlob = await tryCloudRecoveryBeforeApi(trimmedText, settings);
-    if (recoveredBlob) {
+    // 修复 3 + v3.1 第 3/4 项：云端回收守卫——取回则跳过 TTS API；
+    // 确认云端已有但取不回 → 返回 null（不调 API）；无法确认 → 放行
+    const recovery = await tryCloudRecoveryBeforeApi(trimmedText, settings);
+    if (recovery.kind === 'blob') {
       console.log(`🔊 [fetchBlob] 守卫回收命中，跳过 TTS API`);
-      return recoveredBlob;
+      return recovery.blob;
+    }
+    if (recovery.kind === 'blocked' && isBilledTtsEngine(ttsEngine)) {
+      console.warn(`🔊 [fetchBlob] 守卫拦截生成 | ${CLOUD_AUDIO_BLOCKED_ERROR}`);
+      return null;
     }
 
     if (ttsEngine === 'minimax') {
@@ -1126,6 +1312,87 @@ export const geminiService = {
     }
 
     return null;
+  },
+
+  /**
+   * v3.1 第 1 项（预缓存·下载版）：只走「本地缓存 + 云端回收」链路取音频，**绝不调 TTS API**。
+   *
+   * 为什么不能直接拿 fetchAudioBlob 做预取：它在本地与云端都没有时会直接调 TTS API 合成并上传，
+   * 用它预取等于「预生成」——没请求过的句子批量消耗额度。本方法没有 API 分发分支，从结构上杜绝。
+   *
+   * 返回值是给预取调度器看的：
+   * - 'hit'               本地已有，或已从云端取回并落本地缓存（终态）
+   * - 'no-cloud-audio'    本地与云端都没有登记音频（终态，不再重试；播放时按正常流程生成）
+   * - 'download-failed'   有登记但没取回（网络）——下次触发再试
+   *
+   * @param options.signal 预取超时 / 取消信号；中止只会让本次取回落空，不产生任何副作用
+   */
+  async fetchCachedAudioOnly(text: string, options?: { signal?: AbortSignal }): Promise<CachedAudioLookupResult> {
+    if (!text || !text.trim()) return 'no-cloud-audio';
+    const signal = options?.signal;
+
+    const settings = storageService.getSettings();
+    const ttsEngine: TTSEngine = settings.ttsEngine || 'elevenlabs';
+    const trimmedText = text.trim();
+
+    // 第一阶段：本地精确匹配（与 fetchAudioBlob 同序，IndexedDB 读取，无网络）
+    try {
+      const elVoiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
+      const elModelId = getModelIdForEngine(ttsEngine);
+      const { minimaxTtsService } = await import('./minimaxTtsService');
+      const mmVoiceId = settings.minimaxVoiceId || minimaxTtsService.getDefaultVoiceId();
+
+      const [elExact, mmExact] = await Promise.all([
+        elevenLabsCacheService.get(trimmedText, elVoiceId, elModelId).catch(() => null),
+        minimaxTtsService.getCachedAudio(trimmedText, mmVoiceId).catch(() => null),
+      ]);
+      if (elExact || mmExact) return 'hit';
+    } catch { /* ignore */ }
+
+    // 第二阶段：本地模糊匹配（播放链同样认它为本地命中）
+    try {
+      const { minimaxTtsService } = await import('./minimaxTtsService');
+      const [elFuzzy, mmFuzzy] = await Promise.all([
+        elevenLabsCacheService.findByText(trimmedText).catch(() => null),
+        minimaxTtsService.findByText(trimmedText).catch(() => null),
+      ]);
+      if (elFuzzy || mmFuzzy) return 'hit';
+    } catch { /* ignore */ }
+
+    // 第三阶段：云端登记路径（本地 IndexedDB → 云端 sentences 表兜底，公共查询）
+    let lookup: Awaited<ReturnType<typeof lookupCloudAudioPaths>>;
+    try {
+      lookup = await lookupCloudAudioPaths(trimmedText);
+    } catch {
+      // 查询本身抛异常 = 无法判断，交给下一次触发
+      return 'download-failed';
+    }
+    // 查询网络失败（Supabase 返回 error 而不抛异常）：无法确认 ≠ 云端没有。
+    // 报成 no-cloud-audio 会让预取服务把这句标为已处理并清零连续失败计数。
+    if (lookup.status === 'unconfirmed') return 'download-failed';
+
+    const cloudPathEl = lookup.status === 'found' ? lookup.pathEl : null;
+    const cloudPathMm = lookup.status === 'found' ? lookup.pathMm : null;
+    const candidates: Array<{ path: string; engine: 'elevenlabs' | 'minimax' }> = [];
+    if (isRealAudioPath(cloudPathEl)) candidates.push({ path: cloudPathEl, engine: 'elevenlabs' });
+    if (isRealAudioPath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax' });
+
+    if (candidates.length === 0) return 'no-cloud-audio';
+    if (!supabaseService.client) return 'download-failed';
+
+    // 第四阶段：下载并落本地缓存。全部失败也只返回 download-failed，不进入任何 API 分支
+    let sawNetworkError = false;
+    for (const { path, engine } of candidates) {
+      const result = await ttsCloudCacheService.downloadByPathDetailed(path, signal);
+      if ('blob' in result) {
+        console.log(`🔊 [预取] 云端音频已落本地缓存 | [${engine}] | [路径] ${path}`);
+        syncToLocalCache(trimmedText, result.blob, engine, settings).catch(() => {});
+        return 'hit';
+      }
+      if ('error' in result) sawNetworkError = true;
+    }
+
+    return sawNetworkError ? 'download-failed' : 'no-cloud-audio';
   },
 
   startSpeechSynthesisKeepAlive(): void {

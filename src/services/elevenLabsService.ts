@@ -19,6 +19,7 @@
 
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
+import { CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
 import { DEFAULT_VOICES, RECOMMENDED_VOICE_IDS } from './elevenLabsVoices';
 
 export interface ElevenLabsVoice {
@@ -743,7 +744,10 @@ export const elevenLabsService = {
             await playAudioBlob(cloudBlob, loop, rate);
             return { success: true, fromCache: true };
           } catch (playErr) {
-            console.warn(`🔊 [ElevenLabs] 云端缓存播放失败，尝试API请求`);
+            // 云端下载成功 = 存在的正面证明：不再调合成接口（避免云端已有仍重新计费）
+            const msg = playErr instanceof Error ? playErr.message : String(playErr);
+            console.warn(`🔊 [ElevenLabs] 弱网云端缓存播放失败，云端已确认存在，不调合成接口: ${msg}`);
+            return { success: false, error: CLOUD_AUDIO_PLAY_FAILED_ERROR };
           }
         }
       } else {
@@ -757,8 +761,10 @@ export const elevenLabsService = {
             await playAudioBlob(cloudBlob, loop, rate);
             return { success: true, fromCache: true };
           } catch (playErr) {
+            // 云端下载成功 = 存在的正面证明：不再调合成接口（避免云端已有仍重新计费）
             const msg = playErr instanceof Error ? playErr.message : String(playErr);
-            console.warn(`🔊 [ElevenLabs] 云端缓存音频播放失败: ${msg}，重新请求API`);
+            console.warn(`🔊 [ElevenLabs] 云端缓存音频播放失败，云端已确认存在，不调合成接口: ${msg}`);
+            return { success: false, error: CLOUD_AUDIO_PLAY_FAILED_ERROR };
           }
         }
       }
@@ -1112,8 +1118,13 @@ export const elevenLabsService = {
     if (options?.checkCloudFirst) {
       try {
         const guard = await ttsCloudCacheService.checkCloudAudioExists(trimmedText);
-        if (guard.exists) {
-          console.warn(`🔊 [ElevenLabs] 服务层守卫拦截:supabase 已有 ${guard.engine || ''} 录音,拒绝生成 | [文本] ${trimmedText.slice(0, 30)}`);
+        // v3.1 第 5 项：无法确认(error) 与「已存在」同样拒绝生成——L2 通过后网络可能已变化
+        if (guard.exists || guard.error) {
+          if (guard.error) {
+            console.warn(`🔊 [ElevenLabs] 服务层守卫:云端状态无法确认,拒绝生成 | [文本] ${trimmedText.slice(0, 30)}`);
+          } else {
+            console.warn(`🔊 [ElevenLabs] 服务层守卫拦截:supabase 已有 ${guard.engine || ''} 录音,拒绝生成 | [文本] ${trimmedText.slice(0, 30)}`);
+          }
           return null;
         }
       } catch { /* fail-open,守卫失败不阻塞生成 */ }

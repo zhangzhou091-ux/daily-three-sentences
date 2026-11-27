@@ -610,5 +610,7 @@ export const useDictationReading = (
     canGoPrevReadingSentence: canGoPrev,
     canGoNextReadingSentence: canGoNext,
     REPEATS_PER_SENTENCE,
+    // v3.1 第 1 项：把朗读池交给音频预缓存触发器（只读，不参与朗读循环任何逻辑）
+    dictationReadingPool: pool,
   };
 };

@@ -49,6 +49,7 @@ export const storageService = {
   updateSentence: storageSentenceService.updateSentence,
   updateSentenceFields: storageSentenceService.updateSentenceFields,
   clearSentenceAudio: storageSentenceService.clearSentenceAudio,
+  markSentenceAudioPending: storageSentenceService.markSentenceAudioPending,
   clearVocabulary: storageSentenceService.clearVocabulary,
   clearAllData: storageSentenceService.clearAllData,
   // 单句覆盖相关方法

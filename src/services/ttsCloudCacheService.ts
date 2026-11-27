@@ -1,5 +1,12 @@
 import { supabaseService } from './supabaseService';
 import { dbService } from './dbService';
+import {
+  escapeLikePattern,
+  generateStoragePath,
+  generateCloudCacheKey,
+  lookupCloudAudioPaths,
+  isRealAudioPath,
+} from './cloudAudioPaths';
 
 export type TTSEngineType = 'elevenlabs' | 'minimax';
 
@@ -29,30 +36,58 @@ export type CloudDownloadResult =
   | { notFound: true }
   | { error: true };
 
+/** v3.1 第 2 项：文件存在性三态（见 verifyFileExistsDetailed） */
+export type FileExistence = 'exists' | 'notFound' | 'unknown';
+
+/** Storage 报错信息是否表示「对象不存在」（与 downloadByPathDetailed 的判定保持同一组关键字） */
+/**
+ * Storage 报错信息是否表示「对象不存在」。
+ * 存储桶级错误（Bucket not found，状态码同样是 404）不算：它表示桶被删或改名，
+ * 误判为对象 404 会让调用方逐句清掉仍然有效的登记路径。
+ */
+const isBucketLevelMessage = (message: string): boolean => {
+  return /bucket/i.test(message || '');
+};
+
+const isNotFoundMessage = (message: string): boolean => {
+  const msg = message || '';
+  if (isBucketLevelMessage(msg)) return false;
+  return msg.includes('not found') || msg.includes('404') || msg.includes('does not exist');
+};
+
+/**
+ * 非 2xx 响应的「对象不存在」取证：只有错误体给出明确证据才判 notFound，否则 unknown。
+ * 判定从严——误判 notFound 会让调用方清掉仍然有效的元数据，宁可归为「无法确认」。
+ * 存储桶级错误体的状态码同样是 404，所以桶的判断先于状态码判断。
+ */
+const classifyMissingObjectResponse = async (response: Response): Promise<FileExistence> => {
+  try {
+    const declaredLength = Number(response.headers.get('content-length') || '0');
+    if (Number.isFinite(declaredLength) && declaredLength > 4096) return 'unknown';
+    const body = await response.text();
+    if (!body) return 'unknown';
+    if (isBucketLevelMessage(body)) return 'unknown';
+    if (/"statusCode"\s*:\s*"404"/i.test(body)) return 'notFound';
+    if (/object not found/i.test(body)) return 'notFound';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+};
+
+/** 404 响应的错误体是否属于存储桶级（读不到正文或为空一律按对象级处理，维持旧行为） */
+const isBucketLevelErrorResponse = async (response: Response): Promise<boolean> => {
+  try {
+    const body = await response.text();
+    return !!body && isBucketLevelMessage(body);
+  } catch {
+    return false;
+  }
+};
+
 let uploadQueue: UploadTask[] = [];
 let activeUploads = 0;
 let bucketEnsured: boolean | null = null;
-
-const generateStoragePath = (engine: TTSEngineType, cacheKey: string): string => {
-  // elevenlabs 经尾部净化后输出 WAV，并加 v2 版本段使存量污染缓存失效（minimax 路径不变）
-  if (engine === 'elevenlabs') {
-    return `elevenlabs/v2/${cacheKey}.wav`;
-  }
-  return `${engine}/${cacheKey}.mp3`;
-};
-
-const generateCloudCacheKey = (text: string, voice: string, engine: TTSEngineType, modelId?: string): string => {
-  let raw = `${text.trim()}|${engine}|${voice}`;
-  if (engine === 'elevenlabs' && modelId) {
-    raw += `|${modelId}`;
-  }
-  let hash = 5381;
-  for (let i = 0; i < raw.length; i++) {
-    hash = ((hash << 5) + hash) + raw.charCodeAt(i);
-    hash = hash & hash;
-  }
-  return `${engine}_${Math.abs(hash).toString(36)}_${raw.length}`;
-};
 
 const isSupabaseReady = (): boolean => {
   return supabaseService.isReady && !!supabaseService.client;
@@ -229,11 +264,6 @@ const handleMetadataWrite = async (task: UploadTask, storagePath: string): Promi
   }, UPLOAD_RETRY_DELAY);
 };
 
-/** 修复 5:导出供 geminiService 的兜底查询复用,统一 ilike 转义 */
-export const escapeLikePattern = (text: string): string => {
-  return text.replace(/[%_]/g, '\\$&');
-};
-
 const updateSentenceAudioPath = async (
   text: string,
   voice: string,
@@ -383,7 +413,7 @@ export const ttsCloudCacheService = {
         .download(path);
 
       if (error) {
-        if (error.message?.includes('not found') || error.message?.includes('404') || error.message?.includes('does not exist')) {
+        if (isNotFoundMessage(error.message || '')) {
           return null;
         }
         console.warn(`🔊 [CloudCache] 下载失败 [${engine}]:`, error.message);
@@ -445,8 +475,11 @@ export const ttsCloudCacheService = {
    * - { blob }        下载成功
    * - { notFound: true } 确定不存在（404 / 0 字节）——孤儿元数据，调用方清理后放行
    * - { error: true } 网络等其他失败——fail-open 语义，调用方放行
+   *
+   * v3.1 第 3 项：可选 signal——本方法自身不重试、不限时，超时与重试统一由调用方
+   * （播放守卫的 deadline 循环）控制；不传 signal 时行为与之前完全一致。
    */
-  async downloadByPathDetailed(storagePath: string): Promise<CloudDownloadResult> {
+  async downloadByPathDetailed(storagePath: string, signal?: AbortSignal): Promise<CloudDownloadResult> {
     if (!isSupabaseReady()) {
       return { error: true };
     }
@@ -460,11 +493,11 @@ export const ttsCloudCacheService = {
     try {
       const { data, error } = await client.storage
         .from(BUCKET_NAME)
-        .download(storagePath);
+        .download(storagePath, {}, signal ? { signal } : undefined);
 
       if (error) {
         const msg = error.message || '';
-        if (msg.includes('not found') || msg.includes('404') || msg.includes('does not exist')) {
+        if (isNotFoundMessage(msg)) {
           return { notFound: true };
         }
         console.warn(`🔊 [CloudCache] 路径下载失败: ${storagePath}`, msg);
@@ -478,6 +511,7 @@ export const ttsCloudCacheService = {
       console.log(`🔊 [CloudCache] 路径下载成功 | [路径] ${storagePath} | [大小] ${formatSize(data.size)}`);
       return { blob: data };
     } catch (err) {
+      if (signal?.aborted) return { error: true };
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`🔊 [CloudCache] 路径下载异常: ${storagePath}`, msg);
       return { error: true };
@@ -488,15 +522,16 @@ export const ttsCloudCacheService = {
    * 修复 3：public URL 直链下载兜底。SDK 下载失败但网络仍在时，
    * 用 getPublicUrl + fetch 走另一条传输路径再试一次（桶 public:true，无需鉴权）。
    * 不手工拼 URL 字符串——自定义域名/存储端点偏移时手拼会静默 404。
+   * v3.1 第 3 项：可选 signal，语义同 downloadByPathDetailed（本方法不重试、不限时）。
    */
-  async downloadViaPublicUrl(storagePath: string): Promise<Blob | null> {
+  async downloadViaPublicUrl(storagePath: string, signal?: AbortSignal): Promise<Blob | null> {
     if (!isSupabaseReady()) return null;
     if (!storagePath || !storagePath.trim()) return null;
 
     try {
       const client = supabaseService.client!;
       const { data } = client.storage.from(BUCKET_NAME).getPublicUrl(storagePath.trim());
-      const response = await fetch(data.publicUrl);
+      const response = await fetch(data.publicUrl, signal ? { signal } : undefined);
       if (!response.ok) return null;
       const blob = await response.blob();
       if (!blob || blob.size === 0) return null;
@@ -770,102 +805,93 @@ export const ttsCloudCacheService = {
   },
 
   /**
-   * 校验 Storage 桶中文件是否实际存在(不下载文件内容)
-   * 修复 4:HEAD 直链探测——一次请求替代 list,去掉 search 语义依赖与全目录开销,弱网成功率更高
-   * - 2xx → 存在;404 → 不存在
-   * - 403(私有桶)→ 退回 SDK download 第二判定(无 error → 存在)
-   * - 405(不支持 HEAD)→ 退化 Range:bytes=0-0 GET(206/2xx → 存在)
-   * - 其他状态码/网络异常 → false(fail-open「未能确认」语义,调用方放行)
+   * 文件存在性三态（v3.1 第 2 项，修复 4 的三态化）:
+   * - 'exists'    : 确认存在
+   * - 'notFound'  : 确认不存在（孤儿元数据）
+   * - 'unknown'   : 无法确认（网络异常 / 探测超时 / 非预期状态码且无「不存在」证据）
+   * 旧版 verifyFileExists 把 notFound 与 unknown 都折叠成 false，调用方会把「探测失败」误判成
+   * 「文件不存在」。三态化后两个调用方各自决策：管理页遇 unknown 按无法确认处理，播放路径 unknown 保持放行。
    */
-  async verifyFileExists(storagePath: string): Promise<boolean> {
-    if (!isSupabaseReady()) return false;
-    if (!storagePath || !storagePath.trim()) return false;
+  async verifyFileExistsDetailed(storagePath: string, signal?: AbortSignal): Promise<FileExistence> {
+    if (!isSupabaseReady()) return 'unknown';
+    if (!storagePath || !storagePath.trim()) return 'notFound';
 
     const client = supabaseService.client!;
     const trimmedPath = storagePath.trim();
 
     try {
       const { data } = client.storage.from(BUCKET_NAME).getPublicUrl(trimmedPath);
-      const response = await fetch(data.publicUrl, { method: 'HEAD' });
+      const response = await fetch(data.publicUrl, { method: 'HEAD', signal });
 
-      if (response.ok) return true;
-      if (response.status === 404) return false;
+      if (response.ok) return 'exists';
 
       if (response.status === 403) {
         // 私有桶:直链 403 → SDK download 第二判定(当前 public:true 下不会走到)
-        const { error } = await client.storage.from(BUCKET_NAME).download(trimmedPath);
-        return !error;
+        const { error } = await client.storage.from(BUCKET_NAME).download(trimmedPath, {}, signal ? { signal } : undefined);
+        if (!error) return 'exists';
+        return isNotFoundMessage(error.message || '') ? 'notFound' : 'unknown';
       }
 
-      if (response.status === 405) {
-        // 服务端不支持 HEAD → 退化 Range GET
-        const rangeResponse = await fetch(data.publicUrl, { headers: { Range: 'bytes=0-0' } });
-        return rangeResponse.ok || rangeResponse.status === 206;
+      // 404 / 405(服务端不支持 HEAD)或其他非 2xx/403 状态:HEAD 无响应体可读,无法取证 →
+      // 退化为 1 字节 Range GET(负载与 HEAD 同级):2xx/206 → 存在;404 → 读错误体区分
+      // 「对象不存在」与「存储桶不存在」(二者状态码相同);其余读错误体找「对象不存在」的
+      // 明确证据,取不到证据一律 unknown(绝不凭猜测清元数据)
+      const rangeResponse = await fetch(data.publicUrl, { headers: { Range: 'bytes=0-0' }, signal });
+      if (rangeResponse.ok || rangeResponse.status === 206) {
+        void rangeResponse.body?.cancel().catch(() => {});
+        return 'exists';
       }
-
-      return false;
+      if (rangeResponse.status === 404) {
+        return (await isBucketLevelErrorResponse(rangeResponse)) ? 'unknown' : 'notFound';
+      }
+      return await classifyMissingObjectResponse(rangeResponse);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`🔊 [CloudCache] 文件存在性校验异常 | [路径] ${storagePath}`, msg);
-      return false;
+      console.warn(`🔊 [CloudCache] 文件存在性校验异常(无法确认) | [路径] ${storagePath}`, msg);
+      return 'unknown';
     }
+  },
+
+  /**
+   * 兼容旧调用方的布尔语义:仅「确认存在」为 true,notFound / unknown 均为 false(与修复 4 行为一致)。
+   */
+  async verifyFileExists(storagePath: string): Promise<boolean> {
+    return (await this.verifyFileExistsDetailed(storagePath)) === 'exists';
   },
 
   /**
    * 三阶段校验:supabase 是否已存在该句子的录音
    * 阶段1:本地 IndexedDB(无网络开销)
    * 阶段2:本地无记录时兜底直查 supabase sentences 表
-   * 阶段3:对元数据存在的文件做 Storage list 验证(默认开启,可跳过)
+   * 阶段3:对元数据存在的文件做 Storage 存在性验证(默认开启,可跳过)
    * fail-open:任何异常返回 { exists: false }
+   *
+   * v3.1 第 5 项:返回值新增 error 标记——区分「查到没有」(exists:false 且无 error)与
+   * 「无法确认」(error:true:阶段 2 查询网络异常,或阶段 3 文件探测为 unknown)。
+   * 调用方可据此决定:手动生成场景 fail-closed,播放场景仍按 fail-open 放行。
    *
    * @param options.skipFileVerify 弱网场景可传 true 跳过文件验证(仅查元数据)
    */
   async checkCloudAudioExists(
     text: string,
     options?: { skipFileVerify?: boolean }
-  ): Promise<{ exists: boolean; engine?: TTSEngineType; path?: string }> {
+  ): Promise<{ exists: boolean; error?: boolean; engine?: TTSEngineType; path?: string }> {
     const trimmedText = text?.trim();
     if (!trimmedText) return { exists: false };
 
-    let cloudPathEl: string | null = null;
-    let cloudPathMm: string | null = null;
-
-    // 阶段1:本地 IndexedDB(无网络开销,iOS 弱网友好)
-    try {
-      const sentence = await dbService.findByEnglish(trimmedText);
-      if (sentence) {
-        cloudPathEl = sentence.ttsAudioPathEl || null;
-        cloudPathMm = sentence.ttsAudioPathMm || null;
-      }
-    } catch { /* ignore, fail-open */ }
-
-    // 阶段2:本地无记录时兜底直查 supabase sentences 表(避免本地数据陈旧)
-    // 修复 5:补 username 过滤 + ilike 转义,堵 limit(1) 随机取到他人/旧的无路径行
-    if (!cloudPathEl && !cloudPathMm && isSupabaseReady()) {
-      try {
-        const client = supabaseService.client!;
-        const userName = supabaseService.userName;
-        const base = client
-          .from('sentences')
-          .select('tts_audio_path_el, tts_audio_path_mm')
-          .ilike('english', escapeLikePattern(trimmedText))
-          .limit(1);
-        const { data } = userName
-          ? await base.eq('username', userName).single()
-          : await base.single();
-        if (data) {
-          cloudPathEl = data.tts_audio_path_el || null;
-          cloudPathMm = data.tts_audio_path_mm || null;
-        }
-      } catch { /* ignore, fail-open */ }
+    // 阶段1 + 阶段2：本地 IndexedDB → 云端 sentences 表兜底（公共查询，口径见 cloudAudioPaths）
+    const lookup = await lookupCloudAudioPaths(trimmedText);
+    if (lookup.status === 'unconfirmed') {
+      return { exists: false, error: true };
     }
+    const cloudPathEl = lookup.status === 'found' ? lookup.pathEl : null;
+    const cloudPathMm = lookup.status === 'found' ? lookup.pathMm : null;
 
     const candidates: Array<{ path: string; engine: TTSEngineType }> = [];
     // 只要有录音（不论 v1/v2 新旧版本、不论引擎），一律视为已存在，禁止再次生成
     // 'pending' 是本地占位符而非真实存储路径，不参与文件校验（L1 元数据守卫仍会拦截）
-    const isRealStoragePath = (p: string | null): p is string => !!p && p !== 'pending';
-    if (isRealStoragePath(cloudPathEl)) candidates.push({ path: cloudPathEl, engine: 'elevenlabs' });
-    if (isRealStoragePath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax' });
+    if (isRealAudioPath(cloudPathEl)) candidates.push({ path: cloudPathEl, engine: 'elevenlabs' });
+    if (isRealAudioPath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax' });
 
     if (candidates.length === 0) {
       return { exists: false };
@@ -877,12 +903,29 @@ export const ttsCloudCacheService = {
       return { exists: true, engine: first.engine, path: first.path };
     }
 
-    // 阶段3:对元数据存在的文件做 Storage list 验证(防止孤儿元数据)
+    // Supabase 未就绪时无从验证,保持旧行为(视作孤儿元数据,不标记 error)
+    if (!isSupabaseReady()) {
+      return { exists: false };
+    }
+
+    // 阶段3:对元数据存在的文件做 Storage 存在性验证(防止孤儿元数据)
+    // 任一候选探测为 unknown(网络异常/超时)且没有任何一个确认存在 → 整体「无法确认」(error:true)。
+    // iOS Safari 无 Network Information API,弱网下 skipFileVerify 永不触发、恒走本阶段,
+    // 旧版在此把探测失败折叠成 false → 管理页弱信号下误放行重复生成,这正是该洞的收口点。
+    let sawUnknown = false;
     for (const { path, engine } of candidates) {
-      const fileExists = await this.verifyFileExists(path);
-      if (fileExists) {
+      const existence = await this.verifyFileExistsDetailed(path);
+      if (existence === 'exists') {
         return { exists: true, engine, path };
       }
+      if (existence === 'unknown') {
+        sawUnknown = true;
+      }
+    }
+
+    if (sawUnknown) {
+      console.warn(`🔊 [CloudCache] 文件存在性无法确认(网络异常) | [文本] ${trimmedText.slice(0, 30)}`);
+      return { exists: false, error: true };
     }
 
     console.warn(`🔊 [CloudCache] 检测到孤儿元数据 | [文本] ${trimmedText.slice(0, 30)} | 路径: ${candidates.map(c => c.path).join(', ')}`);

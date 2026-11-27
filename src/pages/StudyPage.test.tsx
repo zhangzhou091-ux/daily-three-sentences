@@ -15,8 +15,12 @@ vi.mock('../services/geminiService', () => ({
   geminiService: {
     speak: vi.fn(),
     stop: vi.fn(),
-    setPlaybackRate: vi.fn()
-  }
+    setPlaybackRate: vi.fn(),
+    // v3.1：音频预取仅走「本地缓存 + 云端回收」，绝不调 TTS API
+    fetchCachedAudioOnly: vi.fn(() => Promise.resolve('download-failed'))
+  },
+  CLOUD_AUDIO_BLOCKED_ERROR: '云端已有语音，当前信号差无法取回，请稍后重试',
+  CLOUD_AUDIO_PLAY_FAILED_ERROR: '云端已有语音，本次无法播放，请稍后重试'
 }));
 
 vi.mock('../services/storage', () => ({

@@ -1104,10 +1104,13 @@ class SupabaseService {
   ): CloudSentenceData {
     if (!cloudRecord) return uploadData;
     const result = { ...uploadData };
-    if (!result.tts_audio_path_el && cloudRecord.tts_audio_path_el) {
+    // 'pending' 是本地占位符，与空值同等对待：云端若有真实路径，必须保留。
+    // 否则生成后的占位符一旦赶上同步，就会把云端真实路径覆盖回 'pending'。
+    const isPlaceholder = (value: string | null | undefined): boolean => !value || value === 'pending';
+    if (isPlaceholder(result.tts_audio_path_el) && !isPlaceholder(cloudRecord.tts_audio_path_el)) {
       result.tts_audio_path_el = cloudRecord.tts_audio_path_el;
     }
-    if (!result.tts_audio_path_mm && cloudRecord.tts_audio_path_mm) {
+    if (isPlaceholder(result.tts_audio_path_mm) && !isPlaceholder(cloudRecord.tts_audio_path_mm)) {
       result.tts_audio_path_mm = cloudRecord.tts_audio_path_mm;
     }
     return result;
