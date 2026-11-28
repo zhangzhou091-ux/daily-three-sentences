@@ -451,7 +451,7 @@ export const ttsCloudCacheService = {
     }
 
     // 修复 6（八轮对证终局）：删除 rate !== 1 跳过上传。经核实传入的 blob 恒为原速音频——
-    // MiniMax 三处合成的 voice_setting.speed 硬编码为 1；ElevenLabs 请求体仅 text/model_id/output_format，
+    // MiniMax 三处合成的 voice_setting.speed 硬编码为 1；ElevenLabs 请求体仅 text/model_id（output_format 按官方规范走查询参数），
     // 变速仅在播放时经 playbackRate 生效。原判断为过度保守的遗留逻辑，副作用是焊死孤儿句子的
     // 云端自愈通道（跳过上传 → 不写元数据 → 非 1x 播放反复合成，跨设备/跨缓存清空循环）。
     // 现任意语速播放均可上传 + 写元数据，孤儿句在任意语速下播放一次即自愈。
@@ -819,7 +819,7 @@ export const ttsCloudCacheService = {
    * - 'notFound'  : 确认不存在（孤儿元数据）
    * - 'unknown'   : 无法确认（网络异常 / 探测超时 / 非预期状态码且无「不存在」证据）
    * 旧版 verifyFileExists 把 notFound 与 unknown 都折叠成 false，调用方会把「探测失败」误判成
-   * 「文件不存在」。三态化后两个调用方各自决策：管理页遇 unknown 按无法确认处理，播放路径 unknown 保持放行。
+   * 「文件不存在」。三态化后两个调用方各自决策：管理页遇 unknown 按无法确认处理，播放路径 unknown 同样不生成（见 geminiService 播放守卫）。
    */
   async verifyFileExistsDetailed(storagePath: string, signal?: AbortSignal): Promise<FileExistence> {
     if (!isSupabaseReady()) return 'unknown';
@@ -877,7 +877,8 @@ export const ttsCloudCacheService = {
    *
    * v3.1 第 5 项:返回值新增 error 标记——区分「查到没有」(exists:false 且无 error)与
    * 「无法确认」(error:true:阶段 2 查询网络异常,或阶段 3 文件探测为 unknown)。
-   * 调用方可据此决定:手动生成场景 fail-closed,播放场景仍按 fail-open 放行。
+   * 调用方可据此决定:手动生成场景 fail-closed;播放场景由 geminiService 的守卫处理——
+   * 查不到登记、按路径也没找到录音,或下载失败后探测无法确认时,计费引擎同样不生成。
    *
    * @param options.skipFileVerify 弱网场景可传 true 跳过文件验证(仅查元数据)
    */

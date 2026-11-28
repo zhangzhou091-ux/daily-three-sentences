@@ -14,3 +14,9 @@ export const CLOUD_AUDIO_BLOCKED_ERROR = '云端已有语音，当前信号差�
 
 /** 已取回但播放失败：下载成功即存在性证明，不再调合成接口 */
 export const CLOUD_AUDIO_PLAY_FAILED_ERROR = '云端已有语音，本次无法播放，请稍后重试';
+
+/**
+ * 登记查不到、按路径也没找到：无法区分「从没生成过」和「有旧录音但这次没查到」。
+ * 计费引擎不生成（与管理页弱网下的拦截同一口径），网络恢复后自动恢复
+ */
+export const CLOUD_AUDIO_UNCONFIRMED_ERROR = '网络不佳，无法确认云端是否已有语音，请稍后重试';

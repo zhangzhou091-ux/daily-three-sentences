@@ -3,7 +3,7 @@ import { Sentence } from '../types';
 import { storageService } from '../services/storage';
 import { supabaseService } from '../services/supabaseService';
 import { sentenceAudioService } from '../services/sentenceAudioService';
-import { elevenLabsService } from '../services/elevenLabsService';
+import { elevenLabsService, getModelIdForEngine } from '../services/elevenLabsService';
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
 import { generateUUID } from '../utils/uuid';
 import { getSafeTags } from '../utils/format';
@@ -316,8 +316,11 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
           return;
         }
         const voiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
+        // 模型必须跟随设置里选的 EL 引擎（v3 / multilingual_v2 / v4），否则选了 v4 也仍用 v3 合成。
+        // 设置为非 EL 引擎时 getModelIdForEngine 回退 eleven_v3，与改动前行为一致。
+        const modelId = getModelIdForEngine(settings.ttsEngine || 'elevenlabs');
         // L3 守卫:服务层兜底(防 L2 与 fetchAudioBlob 之间的竞态)
-        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true, onTimeout });
+        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, modelId, { checkCloudFirst: true, onTimeout });
       } else {
         const { minimaxTtsService } = await import('../services/minimaxTtsService');
         const apiKey = settings.minimaxApiKey || '';

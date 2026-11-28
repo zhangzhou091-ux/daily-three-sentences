@@ -8,14 +8,14 @@
  */
 
 import { TTSEngine } from '../types';
-import { elevenLabsService, getModelIdForEngine } from './elevenLabsService';
+import { elevenLabsService, getElevenLabsEngineLabel, getModelIdForEngine, isElevenLabsEngine, EL_MODEL_VARIANTS } from './elevenLabsService';
 import { edgeTtsService } from './edgeTtsService';
 import { storageService } from './storage';
 import { mediaSessionService } from './mediaSessionService';
 import { continuousAudioPlayer } from './continuousAudioPlayer';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { lookupCloudAudioPaths, isRealAudioPath, generateHashAudioPath } from './cloudAudioPaths';
-import { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR, CLOUD_AUDIO_UNCONFIRMED_ERROR } from './ttsGuardMessages';
 import { CLOUD_DOWNLOAD_TIMEOUT_MS, runWithTimeoutSignal } from './ttsTimeout';
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { cryptoService } from './cryptoService';
@@ -613,6 +613,14 @@ const tryUnifiedCacheFirst = async (
     }
   } catch { /* ignore */ }
 
+  // 触发控制：离线 + 计费引擎。放在本地 4 段缓存之后（离线时本地有录音照播）、云端登记查询之前——
+  // 离线时后面的云端查询与下载注定失败，只会白等；「云端有没有旧录音」此刻也无从确认，所以不生成。
+  // 本函数与 fetchAudioBlob 各有一处，守卫入口还有一道同样的保险。
+  if (isOfflineAndBilled(engine)) {
+    console.warn(`🔊 [触发控制] 离线状态，无法确认云端是否已有录音，计费引擎不生成 | [引擎] ${engine}`);
+    return { success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR };
+  }
+
   try {
     // 登记路径：本地 IndexedDB → 云端 sentences 表兜底（公共查询）。查询本身失败时这里不做补救，
     // 由后面的播放守卫负责（守卫会按哈希路径再找一遍）。
@@ -658,22 +666,36 @@ const tryUnifiedCacheFirst = async (
  * v3.1（第 3、4 项）后的统一不变量：
  *   正向确认存在（元数据在手 + HEAD/Range 探测为 exists） ⇒ 永不生成，返回 blocked
  *   确认不存在（404）                                     ⇒ 清陈旧元数据后放行（合法自愈）
- *   无法确认（元数据缺失 / 探测 unknown）                 ⇒ 放行（fail-open，不制造静音）
+ *   登记查不到（本地无路径 + 云端查询失败）、按路径也没找到 ⇒ 计费引擎不生成，返回 unconfirmed
+ *   下载失败后存在性探测无法确认（unknown，不论登记是否在手） ⇒ 计费引擎不生成，返回 unconfirmed
+ *   系统报告离线                                           ⇒ 云端无从查起，计费引擎不生成，返回 unconfirmed
+ *   守卫内部意外出错                                       ⇒ 不再整体放行，同样按 unconfirmed 处理
+ *
+ * 触发控制总则（计费引擎）：只有「在线 + 已确认本地和云端都没有这句话的录音」才允许生成。
+ * 离线、云端或本地存在、结果不明确、检测出错，一律不生成。免费引擎（EdgeTTS / Web Speech）不耗额度，不受此限。
+ * 离线判断有两道：tryUnifiedCacheFirst / fetchAudioBlob 在本地缓存之后、云端查询之前先短路（不发任何云端请求、立即提示），
+ * 守卫入口再拦一次作为保险。离线拦截不记 30 秒记忆——判断不需要联网，重试没有代价，联网后立即恢复。
+ *
+ * 「无法确认就不生成」的原因：登记查不到，或下载失败后连文件在不在都问不出来时，
+ * 无法区分「从没生成过 / 登记是孤儿」和「有旧录音但这次没取到」。后一种情况放行会给已有录音的
+ * 句子再生成一遍并扣额度，所以只对计费引擎拦截；网络恢复、探测给出明确结论后自动恢复。
  *
  * 取回流程（第 3 项·耐心下载）：10 秒硬预算内最多 3 轮「SDK → 直链」，轮间退避 500ms / 1500ms；
  * 每次请求的超时 = 剩余预算（首轮首个请求，给「慢但在动」的下载留出完成时间）
  *                    或 min(4s, 剩余预算)（其余请求，快速失败后的重试不被单个挂死请求吃光预算）。
- * 预算耗尽即止，总时长严格 ≤ 10s + 存在性探测。
+ * 预算耗尽即止，总时长严格 ≤ 10s + 存在性探测（探测另有 12 秒总上限）。
  * 取回全部失败后才进入第 4 项的三态存在性探测。
  *
  * 返回：
  * - { kind: 'blob', blob }    取回云端音频，调用方直接使用、不调 TTS API
  * - { kind: 'blocked' }       云端确认已有音频但当前取不回，调用方不得调 TTS API
- * - { kind: 'allow' }         放行（取不到依据，维持原行为）
+ * - { kind: 'unconfirmed' }   无法确认这句话有没有录音：计费引擎不得调 TTS API
+ * - { kind: 'allow' }         放行（云端明确查无此句 / 登记是孤儿 / 非计费引擎）
  */
 type CloudRecoveryResult =
   | { kind: 'blob'; blob: Blob }
   | { kind: 'blocked' }
+  | { kind: 'unconfirmed' }
   | { kind: 'allow' };
 
 /** registered：路径来自 sentences 表登记（404 时清登记）；否则是按哈希推算的路径（404 不清登记） */
@@ -684,8 +706,10 @@ type CloudRecoveryCandidate = {
 };
 
 /**
- * 登记路径拿不到时的哈希候选：按当前设置的两个引擎音色各推算一条（与上传路径同一算法）。
- * 同音色、同模型下能直接命中已上传的文件，不依赖 sentences 表的登记。
+ * 登记路径拿不到时的哈希候选（与上传路径同一算法），不依赖 sentences 表的登记。
+ * ElevenLabs：同一音色下每个模型的路径各推算一条——缓存键带模型编号，
+ *   换过模型（如 v3 → v4）时只有把各模型的路径都找一遍，才能命中旧录音。当前模型排第一。
+ * MiniMax：按当前设置的音色推算一条。
  */
 const buildHashCandidates = async (
   trimmedText: string,
@@ -695,11 +719,15 @@ const buildHashCandidates = async (
   const ttsEngine: TTSEngine = settings.ttsEngine || 'elevenlabs';
   try {
     const elVoice = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
-    out.push({
-      path: generateHashAudioPath(trimmedText, elVoice, 'elevenlabs', getModelIdForEngine(ttsEngine)),
-      engine: 'elevenlabs',
-      registered: false,
-    });
+    const currentModel = getModelIdForEngine(ttsEngine);
+    const models = [currentModel, ...EL_MODEL_VARIANTS.filter(m => m !== currentModel)];
+    for (const modelId of models) {
+      out.push({
+        path: generateHashAudioPath(trimmedText, elVoice, 'elevenlabs', modelId),
+        engine: 'elevenlabs',
+        registered: false,
+      });
+    }
   } catch { /* ignore */ }
   try {
     // 与本文件其他位置一致：MiniMax 按需加载
@@ -707,15 +735,15 @@ const buildHashCandidates = async (
     const mmVoice = settings.minimaxVoiceId || minimaxTtsService.getDefaultVoiceId();
     out.push({
       path: generateHashAudioPath(trimmedText, mmVoice, 'minimax'),
-      engine: 'minimax',
-      registered: false,
-    });
+    engine: 'minimax',
+    registered: false,
+  });
   } catch { /* ignore */ }
   return out;
 };
 
-/** HEAD-blocked 时 speak 返回的 error 文案（页面层按此常量精确识别，不做模糊匹配）；文案单一出处见 ttsGuardMessages */
-export { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+/** HEAD-blocked / unconfirmed 时 speak 返回的 error 文案（页面层按常量精确识别，不做模糊匹配）；文案单一出处见 ttsGuardMessages */
+export { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR, CLOUD_AUDIO_UNCONFIRMED_ERROR } from './ttsGuardMessages';
 
 /** 预取（下载版）单句取回结果，见 fetchCachedAudioOnly */
 export type CachedAudioLookupResult = 'hit' | 'no-cloud-audio' | 'download-failed';
@@ -733,30 +761,56 @@ const CLOUD_RECOVERY_ATTEMPT_TIMEOUT_MS = 4000;
 /** 第 4 项存在性探测的单次超时（独立于下载预算，在预算耗尽后才执行） */
 const CLOUD_EXISTENCE_PROBE_TIMEOUT_MS = 6000;
 /**
+ * 存在性探测的总上限（毫秒）。候选最多 4 条（ElevenLabs 三个模型 + MiniMax），
+ * 全部挂死时若每条都等满 6 秒，用户要空等 24 秒；先到先探，总时长封顶。
+ */
+const CLOUD_EXISTENCE_PROBE_TOTAL_MS = 12000;
+/**
  * 拦截记忆：HEAD 确认存在并拦截后，同一句在 TTL 内再次进入守卫时直接返回 blocked，
  * 不再重复 6 次下载 + 探测。朗读链每句会连续重试 5 次（取音频 + speak 兜底各进守卫一次），
  * 没有这层记忆，弱网下每句要空转约 1 分钟才跳句。网络恢复（online 事件）立即清空。
+ * 「登记查不到」的拦截（unconfirmed）同样记 30 秒，理由相同。
  */
 const CLOUD_BLOCKED_MEMO_TTL_MS = 30000;
 const cloudBlockedMemo = new Map<string, number>();
-let cloudBlockedMemoListenerBound = false;
+const cloudUnconfirmedMemo = new Map<string, number>();
+let cloudMemoListenerBound = false;
 
-const rememberCloudBlocked = (key: string): void => {
-  cloudBlockedMemo.set(key, Date.now() + CLOUD_BLOCKED_MEMO_TTL_MS);
-  if (!cloudBlockedMemoListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    cloudBlockedMemoListenerBound = true;
-    window.addEventListener('online', () => cloudBlockedMemo.clear());
+/** 记忆命中且未过期 → true；已过期的条目顺手清掉 */
+const popMemo = (memo: Map<string, number>, key: string): boolean => {
+  const until = memo.get(key);
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  memo.delete(key);
+  return false;
+};
+
+const rememberDecision = (memo: Map<string, number>, key: string): void => {
+  memo.set(key, Date.now() + CLOUD_BLOCKED_MEMO_TTL_MS);
+  if (!cloudMemoListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    cloudMemoListenerBound = true;
+    window.addEventListener('online', () => {
+      cloudBlockedMemo.clear();
+      cloudUnconfirmedMemo.clear();
+    });
   }
 };
 
 /** 计费引擎才需要「禁止重复生成」；EdgeTTS / Web Speech 不耗额度，拦截它们只会白白制造静音 */
 const isBilledTtsEngine = (engine: TTSEngine): boolean =>
-  engine === 'elevenlabs' || engine === 'eleven_multilingual_v2' || engine === 'minimax';
+  isElevenLabsEngine(engine) || engine === 'minimax';
+
+/**
+ * 触发控制：系统报告离线 + 计费引擎。只在运行时被调用（模块加载完之后），定义位置不影响执行顺序。
+ */
+const isOfflineAndBilled = (engine: TTSEngine): boolean =>
+  typeof navigator !== 'undefined' && navigator.onLine === false && isBilledTtsEngine(engine);
 
 const waitMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 const ALLOW: CloudRecoveryResult = { kind: 'allow' };
 const BLOCKED: CloudRecoveryResult = { kind: 'blocked' };
+const UNCONFIRMED: CloudRecoveryResult = { kind: 'unconfirmed' };
 
 const runCloudRecoveryBeforeApi = async (
   text: string,
@@ -764,24 +818,43 @@ const runCloudRecoveryBeforeApi = async (
 ): Promise<CloudRecoveryResult> => {
   const trimmedText = text.trim();
   if (!trimmedText) return ALLOW;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return ALLOW;
-  if (!supabaseService.client) return ALLOW;
+  // 没有连接云端：不存在「云端已有录音」这回事，没有可确认的对象，照常放行（本地模式）
+  if (!supabaseService.client) {
+    console.debug('🔊 [守卫] 未连接云端，没有云端录音可回收，不做云端检查');
+    return ALLOW;
+  }
+
+  /** 无法确认这句话有没有录音：拦截并记 30 秒，避免同一句反复重试时每次都空等整段下载与探测 */
+  const blockAsUnconfirmed = (reason: string): CloudRecoveryResult => {
+    console.warn(`🔊 [守卫] 无法确认这句话有没有录音（${reason}），计费引擎不生成 | [文本] ${trimmedText.slice(0, 30)}`);
+    rememberDecision(cloudUnconfirmedMemo, trimmedText);
+    return UNCONFIRMED;
+  };
 
   try {
     // 拦截记忆命中：短期内已确认「存在但取不回」，直接拦截
-    const memoUntil = cloudBlockedMemo.get(trimmedText);
-    if (memoUntil !== undefined) {
-      if (memoUntil > Date.now()) {
-        console.warn(`🔊 [守卫] 拦截记忆命中（云端已有、短期内取不回），不调 TTS API | [文本] ${trimmedText.slice(0, 30)}`);
-        return BLOCKED;
-      }
-      cloudBlockedMemo.delete(trimmedText);
+    if (popMemo(cloudBlockedMemo, trimmedText)) {
+      console.warn(`🔊 [守卫] 拦截记忆命中（云端已有、短期内取不回），不调 TTS API | [文本] ${trimmedText.slice(0, 30)}`);
+      return BLOCKED;
+    }
+    if (popMemo(cloudUnconfirmedMemo, trimmedText)) {
+      console.warn(`🔊 [守卫] 拦截记忆命中（短期内查不到登记），不调 TTS API | [文本] ${trimmedText.slice(0, 30)}`);
+      return UNCONFIRMED;
+    }
+
+    // 触发控制（第二道保险）：离线时云端无从查起。前面的短路通常已经拦下，这里防的是绕过短路的调用方。
+    // 不记 30 秒记忆：判断不需要联网，重试没有代价，联网后立即恢复
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      console.warn(`🔊 [触发控制] 离线状态，无法确认云端是否已有录音，计费引擎不生成 | [文本] ${trimmedText.slice(0, 30)}`);
+      return UNCONFIRMED;
     }
 
     // 元数据确认（本地 IndexedDB → 云端 sentences 表兜底直查，公共查询见 cloudAudioPaths）
     const lookup = await lookupCloudAudioPaths(trimmedText);
     const cloudPathEl = lookup.status === 'found' ? lookup.pathEl : null;
     const cloudPathMm = lookup.status === 'found' ? lookup.pathMm : null;
+    // 云端登记查询失败：这句话「有没有录音」无从判断，后面找不到录音时不放行计费引擎
+    const lookupUnconfirmed = lookup.status === 'unconfirmed';
 
     // 'pending' 为本地占位符，非真实存储路径，不参与回收
     const candidates: CloudRecoveryCandidate[] = [];
@@ -790,8 +863,8 @@ const runCloudRecoveryBeforeApi = async (
 
     if (candidates.length === 0) {
       // 登记路径拿不到时，按哈希路径再找一遍（不依赖 sentences 表的登记）：
-      // - unconfirmed：查询网络失败。弱网下单次查询失败很常见，不补救的话 10 秒耐心下载整段用不上；
-      //   换过音色时也只有登记路径能救回，而登记路径此时查不到。
+      // - unconfirmed：云端登记查询失败。这句话有没有旧录音无从判断，所以把同一音色下
+      //   ElevenLabs 各模型的路径都找一遍（换过模型也能命中旧录音）；找不到时下面不放行计费引擎。
       // - 云端 / 本地登记为 'pending'：生成后的占位符，文件可能已上传但登记尚未回写。
       const sawPending = cloudPathEl === 'pending' || cloudPathMm === 'pending';
       if (lookup.status === 'unconfirmed' || sawPending) {
@@ -799,7 +872,12 @@ const runCloudRecoveryBeforeApi = async (
           if (!candidates.some(c => c.path === candidate.path)) candidates.push(candidate);
         }
       }
-      if (candidates.length === 0) return ALLOW;
+    }
+
+    if (candidates.length === 0) {
+      // 登记查不到，却连一条可找的路径都没有：无从判断这句话有没有旧录音
+      if (lookupUnconfirmed) return blockAsUnconfirmed('哈希路径都推算不出来');
+      return ALLOW;
     }
 
     // ── 第 3 项：耐心下载（deadline 驱动，总预算 ≤ 10s）──
@@ -870,7 +948,9 @@ const runCloudRecoveryBeforeApi = async (
         // 'error'（网络）→ 留在候选里，进入下一轮重试
       }
 
-      if (resolvedOrphan.size === candidates.length) return ALLOW;
+      if (resolvedOrphan.size === candidates.length) {
+        return lookupUnconfirmed ? blockAsUnconfirmed('按路径找过的文件都不存在') : ALLOW;
+      }
       if (budgetExhausted) break;
     }
 
@@ -879,14 +959,17 @@ const runCloudRecoveryBeforeApi = async (
 
     // ── 第 4 项：HEAD-blocked——下载全部失败后做三态存在性探测 ──
     console.warn(`🔊 [守卫] 云端音频耐心下载未成功（预算 ${CLOUD_RECOVERY_BUDGET_MS}ms），进入存在性探测 | [路径] ${pending.map(c => c.path).join(', ')}`);
+    // 探测总上限：先到先探，排在前面的候选用完预算后，后面的立即按 unknown 处理
+    const probeDeadline = Date.now() + CLOUD_EXISTENCE_PROBE_TOTAL_MS;
     for (const { path, engine, registered } of pending) {
-      const existence = await runWithTimeoutSignal(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, signal =>
-        ttsCloudCacheService.verifyFileExistsDetailed(path, signal)
+      const existence = await runWithTimeoutSignal(
+        Math.min(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, probeDeadline - Date.now()),
+        signal => ttsCloudCacheService.verifyFileExistsDetailed(path, signal)
       ).catch(() => 'unknown' as const);
 
       if (existence === 'exists') {
         console.warn(`🔊 [守卫] 存在性探测确认云端已有音频，拦截生成（HEAD-blocked） | [引擎] ${engine} | [路径] ${path}`);
-        rememberCloudBlocked(trimmedText);
+        rememberDecision(cloudBlockedMemo, trimmedText);
         return BLOCKED;
       }
 
@@ -900,14 +983,20 @@ const runCloudRecoveryBeforeApi = async (
         continue;
       }
 
-      console.warn(`🔊 [守卫] 存在性无法确认（unknown），放行生成（fail-open） | [路径] ${path}`);
-      return ALLOW;
+      // 探测无法确认（网络异常 / 超时 / 探测本身抛异常）：分不清「文件在、只是这次问不出来」和
+      // 「登记是孤儿」。前一种情况放行就是给已有录音的句子再生成一遍并扣额度，
+      // 所以不论登记查不查得到，一律不生成；网络恢复后探测给出明确结论，自然恢复
+      return blockAsUnconfirmed('存在性无法确认');
     }
 
-    return ALLOW;
-  } catch { /* 整体 fail-open */ }
-
-  return ALLOW;
+    // 走到这里 = 待探测的路径全部被探测确认不存在：登记是孤儿，重新生成是合法自愈
+    return lookupUnconfirmed ? blockAsUnconfirmed('按路径找过的文件都不存在') : ALLOW;
+  } catch (err) {
+    // 守卫内部意外出错：结果不可信，不再整体放行。按「无法确认」处理——计费引擎不生成，免费引擎不受影响。
+    // 异常对象必须打出来：这是排查守卫自身问题的唯一线索
+    console.warn('🔊 [守卫] 内部异常，无法确认云端是否已有录音，计费引擎不生成 |', err);
+    return blockAsUnconfirmed('守卫内部异常');
+  }
 };
 
 /**
@@ -948,7 +1037,7 @@ export const geminiService = {
     if (cacheResult) return cacheResult;
 
     // 修复 3 + v3.1 第 3/4 项：云端回收守卫——
-    // 取回云端音频 → 直接播放、不调 API；确认存在但取不回 → 拦截（计费引擎）；无法确认 → 放行
+    // 取回云端音频 → 直接播放、不调 API；确认存在但取不回 → 拦截（计费引擎）；无法确认 → 同样拦截（计费引擎）
     const recovery = await tryCloudRecoveryBeforeApi(text, settings);
     if (recovery.kind === 'blob') {
       const played = await playCachedBlob(recovery.blob, loop, speechRate);
@@ -961,6 +1050,9 @@ export const geminiService = {
         return { success: false, error: CLOUD_AUDIO_PLAY_FAILED_ERROR };
       }
       console.warn('🔊 [守卫] 回收音频播放失败，免费引擎转入 API 路径');
+    } else if (recovery.kind === 'unconfirmed' && isBilledTtsEngine(ttsEngine)) {
+      console.warn(`🔊 [守卫] 登记查不到、也没找到录音，不生成 | ${CLOUD_AUDIO_UNCONFIRMED_ERROR}`);
+      return { success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR };
     } else if (recovery.kind === 'blocked' && isBilledTtsEngine(ttsEngine)) {
       console.warn(`🔊 [守卫] 拦截生成 | ${CLOUD_AUDIO_BLOCKED_ERROR}`);
       return { success: false, error: CLOUD_AUDIO_BLOCKED_ERROR };
@@ -1031,7 +1123,7 @@ export const geminiService = {
       });
     };
 
-    if (ttsEngine === 'elevenlabs' || ttsEngine === 'eleven_multilingual_v2') {
+    if (isElevenLabsEngine(ttsEngine)) {
       const result = await tryElevenLabs();
       if (result.success) return result;
       console.error(`🔊 [ElevenLabs] 调用失败: ${result.error}`);
@@ -1124,16 +1216,16 @@ export const geminiService = {
   getCurrentEngineInfo(): { engine: string; voiceName: string; isLocal: boolean } {
     const settings = storageService.getSettings();
     const ttsEngine: TTSEngine = settings.ttsEngine || 'elevenlabs';
-    if (ttsEngine === 'elevenlabs' || ttsEngine === 'eleven_multilingual_v2') {
+    if (isElevenLabsEngine(ttsEngine)) {
       const voiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
       const apiKey = settings.elevenLabsApiKey;
       // 检查加密或明文 API Key 是否存在
       const hasKey = apiKey && (apiKey.startsWith('aes:') || apiKey.trim());
       if (!hasKey) {
-        return { engine: ttsEngine === 'eleven_multilingual_v2' ? 'ElevenLabs Multilingual V2 (未配置)' : 'ElevenLabs (未配置)', voiceName: '未配置', isLocal: false };
+        return { engine: `${getElevenLabsEngineLabel(ttsEngine)} (未配置)`, voiceName: '未配置', isLocal: false };
       }
       const popularVoice = elevenLabsService.getPopularVoices().find(v => v.voice_id === voiceId);
-      return { engine: ttsEngine === 'eleven_multilingual_v2' ? 'ElevenLabs Multilingual V2' : 'ElevenLabs', voiceName: popularVoice?.name || voiceId, isLocal: false };
+      return { engine: getElevenLabsEngineLabel(ttsEngine), voiceName: popularVoice?.name || voiceId, isLocal: false };
     }
     if (ttsEngine === 'minimax') {
       const voiceId = settings.minimaxVoiceId || 'English_expressive_narrator';
@@ -1214,6 +1306,13 @@ export const geminiService = {
       if (elFuzzy) { console.log(`🔊 [fetchBlob] ElevenLabs 本地模糊命中`); return elFuzzy; }
       if (mmFuzzy) { console.log(`🔊 [fetchBlob] MiniMax 本地模糊命中`); return mmFuzzy; }
 
+      // 触发控制：离线 + 计费引擎。本地缓存（上面两段）之后、任何云端请求之前。
+      // 不生成、不预取，返回 null 由调用链按既有回退处理
+      if (isOfflineAndBilled(ttsEngine)) {
+        console.warn(`🔊 [触发控制] 离线状态，无法确认云端是否已有录音，不生成也不预取 | [引擎] ${ttsEngine}`);
+        return null;
+      }
+
       // 登记路径：本地 IndexedDB → 云端 sentences 表兜底（公共查询）。
       // 这里是 tryUnifiedCacheFirst 之后的第二次按路径下载；查询失败或登记为 'pending' 的补救
       // 由下面的播放守卫完成（守卫会按哈希路径再找一遍）。
@@ -1248,11 +1347,16 @@ export const geminiService = {
     } catch { /* ignore */ }
 
     // 修复 3 + v3.1 第 3/4 项：云端回收守卫——取回则跳过 TTS API；
-    // 确认云端已有但取不回 → 返回 null（不调 API）；无法确认 → 放行
+    // 确认云端已有但取不回 → 返回 null（不调 API）；
+    // 登记查不到、按路径也没找到 → 计费引擎同样返回 null（原因见 runCloudRecoveryBeforeApi）
     const recovery = await tryCloudRecoveryBeforeApi(trimmedText, settings);
     if (recovery.kind === 'blob') {
       console.log(`🔊 [fetchBlob] 守卫回收命中，跳过 TTS API`);
       return recovery.blob;
+    }
+    if (recovery.kind === 'unconfirmed' && isBilledTtsEngine(ttsEngine)) {
+      console.warn(`🔊 [fetchBlob] 登记查不到、也没找到录音，不生成 | ${CLOUD_AUDIO_UNCONFIRMED_ERROR}`);
+      return null;
     }
     if (recovery.kind === 'blocked' && isBilledTtsEngine(ttsEngine)) {
       console.warn(`🔊 [fetchBlob] 守卫拦截生成 | ${CLOUD_AUDIO_BLOCKED_ERROR}`);
@@ -1273,7 +1377,7 @@ export const geminiService = {
       }
     }
 
-    if (ttsEngine === 'elevenlabs' || ttsEngine === 'eleven_multilingual_v2') {
+    if (isElevenLabsEngine(ttsEngine)) {
       const apiKey = await decryptApiKey(settings.elevenLabsApiKey);
       const voiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
       if (!apiKey || !apiKey.trim()) return null;

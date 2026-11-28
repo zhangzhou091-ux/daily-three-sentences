@@ -4,13 +4,13 @@ import { storageService } from '../services/storage';
 import { supabaseService } from '../services/supabaseService';
 import { syncQueueService } from '../services/syncQueueService';
 import { geminiService } from '../services/geminiService';
-import { elevenLabsService, ElevenLabsVoice } from '../services/elevenLabsService';
+import { elevenLabsService, ElevenLabsVoice, getModelIdForEngine, isElevenLabsEngine } from '../services/elevenLabsService';
 import { elevenLabsCacheService } from '../services/elevenLabsCacheService';
 import { RECOMMENDED_VOICE_IDS } from '../services/elevenLabsVoices';
 import { minimaxTtsService, MiniMaxVoice } from '../services/minimaxTtsService';
 import { edgeTtsService, POPULAR_VOICES as EdgePopularVoices } from '../services/edgeTtsService';
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
-import { UserSettings } from '../types';
+import { TTSEngine, UserSettings } from '../types';
 import EnvCheckPanel from '../components/EnvCheckPanel';
 import DiagnosticsPanel from '../components/DiagnosticsPanel';
 import ScheduleDebugPanel from '../components/ScheduleDebugPanel';
@@ -105,14 +105,16 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
     }
   }, [settings.ttsEngine, settings.elevenLabsApiKey, settings.elevenLabsVoiceId, settings.webSpeechVoice, settings.speechRate]);
 
-  const handleValidateElevenLabsKey = useCallback(async (apiKey: string) => {
+  // modelId 必传：ElevenLabs 各模型的账号权限互相独立，用 v3 探测成功证明不了 v4 可用。
+  // 设为可选参数会让新增调用点漏传时静默退回 v3 校验，恰好复现方案 D4 要修的问题。
+  const handleValidateElevenLabsKey = useCallback(async (apiKey: string, modelId: string) => {
     if (!apiKey || !apiKey.trim()) {
       setElevenLabsKeyStatus('idle');
       return;
     }
     setElevenLabsKeyValidating(true);
     try {
-      const result = await elevenLabsService.validateApiKey(apiKey);
+      const result = await elevenLabsService.validateApiKey(apiKey, modelId);
       if (result.valid) {
         setElevenLabsKeyStatus('valid');
         const voices = await elevenLabsService.fetchVoices(apiKey);
@@ -520,19 +522,27 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
                 <label className="text-[10px] font-black text-gray-600 uppercase tracking-widest">TTS 引擎</label>
                 <select
                   value={settings.ttsEngine || 'elevenlabs'}
-                  onChange={(e) => handleUpdate('ttsEngine', e.target.value as 'elevenlabs' | 'eleven_multilingual_v2' | 'minimax' | 'edgeTts' | 'webSpeech')}
+                  onChange={(e) => {
+                    const nextEngine = e.target.value as TTSEngine;
+                    handleUpdate('ttsEngine', nextEngine);
+                    // 切换模型后密钥的「已验证」徽标不再适用（账号对不同模型权限不同），清掉避免误导
+                    if (isElevenLabsEngine(nextEngine)) {
+                      setElevenLabsKeyStatus('idle');
+                    }
+                  }}
                   className="text-sm font-bold text-gray-900 bg-gray-50 rounded-xl px-4 py-3 border-none focus:ring-2 focus:ring-blue-100 w-full cursor-pointer"
                   disabled={loading}
                 >
                   <option value="elevenlabs">ElevenLabs (最高质量，缓存后不消耗额度)</option>
                   <option value="eleven_multilingual_v2">ElevenLabs Multilingual V2 (更稳定的多语言模型)</option>
+                  <option value="eleven_v4">ElevenLabs v4 (最新旗舰模型，90+ 语言)</option>
                   <option value="minimax">MiniMax (直连 API，高质量多语言)</option>
                   <option value="edgeTts">EdgeTTS (微软免费语音，无需密钥)</option>
                   <option value="webSpeech">浏览器原生语音 (无需下载)</option>
                 </select>
                 <p className="text-[10px] text-gray-500">所选引擎失败时将直接报错，不自动回退</p>
               </div>
-              {(settings.ttsEngine === 'elevenlabs' || settings.ttsEngine === 'eleven_multilingual_v2') && (
+              {isElevenLabsEngine(settings.ttsEngine || 'elevenlabs') && (
                 <div className="space-y-4 p-4 bg-gradient-to-br from-purple-50 to-indigo-50 rounded-2xl">
                   <div className="flex items-center gap-2 mb-1">
                     <span className="text-sm">🎙️</span>
@@ -572,7 +582,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
                         </button>
                       </div>
                       <button
-                        onClick={() => handleValidateElevenLabsKey(settings.elevenLabsApiKey || '')}
+                        onClick={() => handleValidateElevenLabsKey(settings.elevenLabsApiKey || '', getModelIdForEngine(settings.ttsEngine || 'elevenlabs'))}
                         disabled={elevenLabsKeyValidating || !settings.elevenLabsApiKey}
                         className="px-4 py-3 bg-indigo-500 text-white rounded-xl text-xs font-bold hover:bg-indigo-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                       >
@@ -796,7 +806,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
                   </div>
                 </div>
               )}
-              {(settings.ttsEngine === 'elevenlabs' || settings.ttsEngine === 'eleven_multilingual_v2' || settings.ttsEngine === 'minimax') && (
+              {(isElevenLabsEngine(settings.ttsEngine || 'elevenlabs') || settings.ttsEngine === 'minimax') && (
                 <div className="space-y-4 p-4 bg-gradient-to-br from-amber-50 to-orange-50 rounded-2xl">
                   <div className="flex items-center gap-2 mb-1">
                     <span className="text-sm">☁️</span>

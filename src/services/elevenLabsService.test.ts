@@ -1148,7 +1148,7 @@ describe('elevenLabsService - iOS 兼容性修复验证', () => {
       });
     });
 
-    it('iOS 离线状态无缓存且队列已满时应返回错误', async () => {
+    it('iOS 离线状态无缓存 → 直接返回离线错误，不排队、不发任何请求', async () => {
       setupIOS();
 
       Object.defineProperty(navigator, 'onLine', {
@@ -1160,21 +1160,27 @@ describe('elevenLabsService - iOS 兼容性修复验证', () => {
       mockCacheGet.mockResolvedValue(null);
       mockCacheGetStale.mockResolvedValue(null);
       mockCloudCacheGet.mockResolvedValue(null);
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
 
       const { elevenLabsService } = await import('./elevenLabsService');
 
-      const pending1 = elevenLabsService.speak('Offline 1', validApiKey, '21m00Tcm4TlvDq8ikWAM');
-      const pending2 = elevenLabsService.speak('Offline 2', validApiKey, '21m00Tcm4TlvDq8ikWAM');
-      const pending3 = elevenLabsService.speak('Offline 3', validApiKey, '21m00Tcm4TlvDq8ikWAM');
+      // 原先离线请求会进「待重试队列」并一直挂到联网；现在必须立刻有结果
+      const result = await Promise.race([
+        elevenLabsService.speak('Offline no cache', validApiKey, '21m00Tcm4TlvDq8ikWAM'),
+        new Promise<null>(resolve => setTimeout(() => resolve(null), 2000)),
+      ]);
 
-      const result = await elevenLabsService.speak(
-        'Offline no cache',
-        validApiKey,
-        '21m00Tcm4TlvDq8ikWAM',
-      );
+      expect(result).not.toBeNull();
+      expect(result?.success).toBe(false);
+      expect(result?.error).toContain('离线');
+      expect(fetchSpy).not.toHaveBeenCalled();
 
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('离线');
+      // 联网事件不再自动补发：原先队列里的请求会在这一刻绕过播放守卫直接调合成接口
+      window.dispatchEvent(new Event('online'));
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      expect(fetchSpy).not.toHaveBeenCalled();
 
       Object.defineProperty(navigator, 'onLine', {
         value: true,

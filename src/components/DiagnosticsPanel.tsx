@@ -1,7 +1,7 @@
 import React, { useState, useCallback } from 'react';
 import { storageService } from '../services/storage';
 import { supabaseService } from '../services/supabaseService';
-import { elevenLabsService } from '../services/elevenLabsService';
+import { elevenLabsService, getModelIdForEngine, isElevenLabsEngine, buildSynthesisUrl } from '../services/elevenLabsService';
 import { minimaxTtsService } from '../services/minimaxTtsService';
 import { checkEdgeTtsAvailability, resetAvailabilityCache } from '../services/edgeTtsService';
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
@@ -28,7 +28,6 @@ interface AudioProbeResult {
   playErrorCode: string;
 }
 
-const EL_API_BASE = 'https://api.elevenlabs.io';
 const MM_API_BASE = 'https://api.minimaxi.com';
 
 const runHealthCheck = async (
@@ -114,10 +113,10 @@ const runHealthCheck = async (
   try {
     const engine: TTSEngine = settings.ttsEngine || 'elevenlabs';
     const engineNames: Record<TTSEngine, string> = {
-      elevenlabs: 'ElevenLabs', eleven_multilingual_v2: 'ElevenLabs Multilingual V2', minimax: 'MiniMax', edgeTts: 'EdgeTTS', webSpeech: 'Web Speech API',
+      elevenlabs: 'ElevenLabs', eleven_multilingual_v2: 'ElevenLabs Multilingual V2', eleven_v4: 'ElevenLabs v4', minimax: 'MiniMax', edgeTts: 'EdgeTTS', webSpeech: 'Web Speech API',
     };
     const name = engineNames[engine];
-    if (engine === 'elevenlabs' || engine === 'eleven_multilingual_v2') {
+    if (isElevenLabsEngine(engine)) {
       if (!settings.elevenLabsApiKey?.trim()) {
         update('tts_engine', { status: 'fail', detail: `${name}: 未配置 API 密钥`, suggestion: '请在设置中填写 ElevenLabs API 密钥，或在 elevenlabs.io 注册获取免费额度' });
       } else if (!settings.elevenLabsVoiceId) {
@@ -145,9 +144,10 @@ const runHealthCheck = async (
   update('tts_api', { status: 'checking', detail: '检测中...' });
   try {
     const engine: TTSEngine = settings.ttsEngine || 'elevenlabs';
-    if (engine === 'elevenlabs' || engine === 'eleven_multilingual_v2') {
+    if (isElevenLabsEngine(engine)) {
       if (settings.elevenLabsApiKey?.trim()) {
-        const result = await elevenLabsService.validateApiKey(settings.elevenLabsApiKey.trim());
+        // 按当前引擎实际使用的模型校验：账号对不同模型的权限不同，用别的模型校验会掩盖权限问题
+        const result = await elevenLabsService.validateApiKey(settings.elevenLabsApiKey.trim(), getModelIdForEngine(engine));
         if (result.valid) {
           update('tts_api', { status: 'pass', detail: 'ElevenLabs API 密钥有效' });
         } else {
@@ -547,7 +547,7 @@ const runAudioProbe = async (
     const voiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
     const elResult = await testEngine(
       'ElevenLabs',
-      `${EL_API_BASE}/v1/text-to-speech/${voiceId}`,
+      buildSynthesisUrl(voiceId),
       {
         'Content-Type': 'application/json',
         'xi-api-key': settings.elevenLabsApiKey.trim(),
@@ -556,7 +556,6 @@ const runAudioProbe = async (
       {
         text: testText,
         model_id: elevenLabsService.getDefaultModel(),
-        output_format: 'mp3_44100_128',
       }
     );
     results.push(elResult);

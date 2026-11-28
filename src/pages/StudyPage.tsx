@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Sentence, StudyStep } from '../types';
-import { geminiService, CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from '../services/geminiService';
+import { geminiService, CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR, CLOUD_AUDIO_UNCONFIRMED_ERROR } from '../services/geminiService';
 import { storageService } from '../services/storage';
 import { syncQueueService } from '../services/syncQueueService';
 import { unlockAudioEngine, isAudioEngineUnlocked, isIOSAudio } from '../services/audioUnlockService';
@@ -514,7 +514,12 @@ const StudyPage: React.FC<StudyPageProps> = ({ sentences, onUpdate }) => {
       // v3.1 第 4 项：仅精确识别「云端已有、信号差取不回」这一种拦截并提示；
       // 其余失败保持原有行为（不弹提示），避免把用户主动停止等情形误报成错误。
       // 「云端已有、本次无法播放」同属拦截：不提示的话用户点了播放没有任何反馈。
-      if (result && !result.success && (result.error === CLOUD_AUDIO_BLOCKED_ERROR || result.error === CLOUD_AUDIO_PLAY_FAILED_ERROR)) {
+      // 「登记查不到、也没找到录音」也归这一类：不提示的话用户点了播放同样没有任何反馈。
+      if (result && !result.success && (
+        result.error === CLOUD_AUDIO_BLOCKED_ERROR ||
+        result.error === CLOUD_AUDIO_PLAY_FAILED_ERROR ||
+        result.error === CLOUD_AUDIO_UNCONFIRMED_ERROR
+      )) {
         setSpeakingText(null);
         setSpeakError(result.error);
         setTimeout(() => setSpeakError(null), 4000);

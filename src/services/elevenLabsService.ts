@@ -44,25 +44,50 @@ interface NetworkQualitySnapshot {
   timestamp: number;
 }
 
-interface PendingSpeakRequest {
-  text: string;
-  apiKey: string;
-  voiceId: string;
-  loop: boolean;
-  modelId: string;
-  rate: number;
-  resolve: (result: SpeakResult) => void;
-}
-
 const API_BASE = 'https://api.elevenlabs.io';
 const DEFAULT_MODEL = 'eleven_v3';
 export const ELEVEN_MULTILINGUAL_V2_MODEL = 'eleven_multilingual_v2';
+/** Eleven v4：官方当前旗舰（90+ 语言、单请求 100,000 字符、$0.08/1K 字符） */
+export const ELEVEN_V4_MODEL = 'eleven_v4';
 
-/** 根据设置中的 TTS 引擎返回 ElevenLabs model_id：v2 引擎用 multilingual_v2，其余用默认模型 */
-export const getModelIdForEngine = (engine: string): string => {
-  return engine === 'eleven_multilingual_v2' ? ELEVEN_MULTILINGUAL_V2_MODEL : DEFAULT_MODEL;
+/**
+ * 引擎 → ElevenLabs model_id 的唯一映射。
+ * 未登记的取值（含旧存档里的脏值、其它引擎）一律回退 DEFAULT_MODEL(eleven_v3)，
+ * 绝不静默切到新模型 —— 换模型会换缓存文件，必须由用户显式选择。
+ */
+const ENGINE_MODEL_MAP: Record<string, string | undefined> = {
+  eleven_multilingual_v2: ELEVEN_MULTILINGUAL_V2_MODEL,
+  eleven_v4: ELEVEN_V4_MODEL,
 };
-const DEFAULT_OUTPUT_FORMAT = 'mp3_44100_128';
+
+/** 根据设置中的 TTS 引擎返回 ElevenLabs model_id */
+export const getModelIdForEngine = (engine: string): string => ENGINE_MODEL_MAP[engine] ?? DEFAULT_MODEL;
+
+/**
+ * 所有可能生成过 ElevenLabs 录音的 model_id（ getModelIdForEngine 的全部取值）。
+ * 缓存键与云端路径都带模型编号：查不到登记、改按路径找旧录音时，必须把每个模型的路径都找一遍，
+ * 否则换了模型（如 v3 → v4）就找不到旧录音。将来新增模型时在此登记。
+ */
+export const EL_MODEL_VARIANTS: readonly string[] = [
+  DEFAULT_MODEL,
+  ELEVEN_MULTILINGUAL_V2_MODEL,
+  ELEVEN_V4_MODEL,
+];
+
+/** 是否为 ElevenLabs 系引擎（v3 / multilingual_v2 / v4 共用密钥、音色列表与云端缓存前缀） */
+export const isElevenLabsEngine = (engine: string): boolean =>
+  engine === 'elevenlabs' || engine === 'eleven_multilingual_v2' || engine === 'eleven_v4';
+
+/** ElevenLabs 系引擎的显示名 */
+export const getElevenLabsEngineLabel = (engine: string): string => {
+  if (engine === 'eleven_multilingual_v2') return 'ElevenLabs Multilingual V2';
+  if (engine === 'eleven_v4') return 'ElevenLabs v4';
+  return 'ElevenLabs';
+};
+export const DEFAULT_OUTPUT_FORMAT = 'mp3_44100_128';
+/** 官方 API 参考把 output_format 列为查询参数（请求体字段表里没有它），所以拼在 URL 上 */
+export const buildSynthesisUrl = (voiceId: string): string =>
+  `${API_BASE}/v1/text-to-speech/${voiceId}?output_format=${DEFAULT_OUTPUT_FORMAT}`;
 const BASE_SPEAK_TIMEOUT = 20000;
 const VOICES_CACHE_TTL = 30 * 60 * 1000;
 const VALIDATE_TIMEOUT = 15000;
@@ -76,7 +101,6 @@ const WEAK_NETWORK_LATENCY_THRESHOLD = 2000;
 
 const MEDIUM_NETWORK_LATENCY_THRESHOLD = 800;
 const CONNECTIVITY_CHECK_INTERVAL = 30000;
-const MAX_PENDING_REQUESTS = 3;
 
 let currentAudioElement: HTMLAudioElement | null = null;
 let activePlaybackAudio: HTMLAudioElement | null = null;
@@ -89,7 +113,6 @@ let networkOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 let lastConnectivityCheck = 0;
 let connectivityCheckResult: boolean | null = null;
 let lastNetworkQuality: NetworkQualitySnapshot | null = null;
-let pendingRequests: PendingSpeakRequest[] = [];
 const activeSpeakRequests = new Map<string, Promise<SpeakResult>>();
 
 const isIOS = (): boolean => {
@@ -99,14 +122,8 @@ const isIOS = (): boolean => {
 };
 
 const updateNetworkStatus = (online: boolean) => {
-  const wasOffline = !networkOnline;
   networkOnline = online;
   console.log(`🔊 [ElevenLabs] 网络状态: ${online ? '在线' : '离线'}`);
-
-  if (online && wasOffline && pendingRequests.length > 0) {
-    console.log(`🔊 [ElevenLabs] 网络恢复，处理 ${pendingRequests.length} 个待重试请求`);
-    processPendingRequests();
-  }
 };
 
 if (typeof window !== 'undefined') {
@@ -189,14 +206,6 @@ const getAdaptiveRetries = (quality: NetworkQuality): number => {
   }
 };
 
-const processPendingRequests = () => {
-  const requests = pendingRequests.splice(0, MAX_PENDING_REQUESTS);
-  for (const req of requests) {
-    elevenLabsService.speak(req.text, req.apiKey, req.voiceId, req.loop, req.modelId, req.rate)
-      .then(req.resolve);
-  }
-};
-
 /** POPULAR_VOICES — 从 elevenLabsVoices.ts 派生为 ElevenLabsVoice 格式 */
 const POPULAR_VOICES: ElevenLabsVoice[] = DEFAULT_VOICES.map(v => ({
   voice_id: v.voice_id,
@@ -261,6 +270,33 @@ const disconnectSource = () => {
   if (currentSource) {
     try { currentSource.disconnect(); } catch { /* ignore */ }
     currentSource = null;
+  }
+};
+
+/**
+ * 从合成响应里读出音频。
+ * - iPhone / iPad：直接用 arrayBuffer() 读，再按响应头的音频类型拼成 Blob，不走 response.blob()。
+ *   拼出来的 Blob 与 response.blob() 读出来的等价，后续的净化、缓存、上传、播放都不用改。
+ * - 其他平台：先按 response.blob() 读，抛错才换 arrayBuffer()。
+ * 不做「读到空再换读法」：一次响应的内容只能读一次，读过之后再换读法读不出来；
+ * 读到空数据交给调用方按原有规则处理。
+ * 读数据被中止时原样抛出，由调用方按原有的超时分支处理。
+ */
+const readAudioResponse = async (response: Response): Promise<Blob> => {
+  const readAsBuffer = async (): Promise<Blob> => {
+    const buffer = await response.arrayBuffer();
+    const contentType = response.headers.get('content-type')?.split(';')[0].trim() || 'audio/mpeg';
+    return new Blob([buffer], { type: contentType });
+  };
+
+  if (isIOS()) return readAsBuffer();
+
+  try {
+    return await response.blob();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    console.warn(`🔊 [ElevenLabs] response.blob() 读取失败，改用 arrayBuffer(): ${err instanceof Error ? err.message : String(err)}`);
+    return readAsBuffer();
   }
 };
 
@@ -746,13 +782,9 @@ export const elevenLabsService = {
           }
         }
 
-        if (pendingRequests.length < MAX_PENDING_REQUESTS) {
-          return new Promise<SpeakResult>((resolve) => {
-            pendingRequests.push({ text: trimmedText, apiKey, voiceId, loop, modelId, rate, resolve });
-            console.log(`🔊 [ElevenLabs] 离线状态，请求已加入待重试队列 (${pendingRequests.length}/${MAX_PENDING_REQUESTS})`);
-          });
-        }
-
+        // 离线且没有本地录音：直接报离线，不排队等联网后补发。
+        // 原先的离线队列会在网络恢复时绕过播放守卫直接调合成接口——云端已有、只是本地没有缓存的句子
+        // 会被再生成一遍并扣额度。离线时点的句子，联网后由用户再点一次，照常走守卫：有旧录音播旧的，没有才生成。
         return { success: false, error: '当前处于离线状态，且无可用缓存。请连接网络后重试' };
       }
 
@@ -814,11 +846,10 @@ export const elevenLabsService = {
           const requestBody = {
             text: trimmedText,
             model_id: modelId,
-            output_format: DEFAULT_OUTPUT_FORMAT,
           };
           console.log(`🔊 [ElevenLabs] API 请求 | [尝试] ${attempt + 1}/${adaptiveRetries} | [文本长度] ${trimmedText.length} | [模型] ${modelId} | [语音] ${voiceId} | [格式] ${DEFAULT_OUTPUT_FORMAT} | [超时] ${adaptiveTimeout}ms`);
 
-          response = await fetch(`${API_BASE}/v1/text-to-speech/${voiceId}`, {
+          response = await fetch(buildSynthesisUrl(voiceId), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -903,9 +934,9 @@ export const elevenLabsService = {
 
       // 读数据一段：响应头到了之后，数据卡住最多等 BODY_READ_TIMEOUT_MS
       t.arm(BODY_READ_TIMEOUT_MS);
-      audioBlob = await response.blob();
+      audioBlob = await readAudioResponse(response);
       t.disarm();
-      console.log(`🔊 [ElevenLabs] response.blob() | [大小] ${audioBlob.size} | [类型] ${audioBlob.type}`);
+      console.log(`🔊 [ElevenLabs] 音频已读取 | [大小] ${audioBlob.size} | [类型] ${audioBlob.type}`);
 
       if (!audioBlob || audioBlob.size === 0) {
         return { success: false, error: '未收到音频数据' };
@@ -995,7 +1026,12 @@ export const elevenLabsService = {
     }
   },
 
-  async validateApiKey(apiKey: string): Promise<{ valid: boolean; error?: string }> {
+  /**
+   * 校验密钥是否可用。
+   * modelId 必须传「用户实际要用的那个模型」：账号对不同模型的权限不同，
+   * 用 v3 校验却用 v4 合成，会把 v4 的权限问题伪装成「密钥有效」。
+   */
+  async validateApiKey(apiKey: string, modelId: string = DEFAULT_MODEL): Promise<{ valid: boolean; error?: string }> {
     if (!apiKey || !apiKey.trim()) {
       return { valid: false, error: '请输入 API 密钥' };
     }
@@ -1008,10 +1044,10 @@ export const elevenLabsService = {
 
     if (validationCache &&
         validationCache.key === trimmedKey &&
-        validationCache.modelId === DEFAULT_MODEL &&
+        validationCache.modelId === modelId &&
         Date.now() - validationCache.timestamp < VALIDATE_CACHE_TTL) {
       if (validationCache.valid) {
-        console.log(`🔊 [ElevenLabs] 使用缓存的验证结果（有效）| [模型] ${DEFAULT_MODEL}`);
+        console.log(`🔊 [ElevenLabs] 使用缓存的验证结果（有效）| [模型] ${modelId}`);
         return { valid: true };
       }
       if (Date.now() - validationCache.timestamp > 30 * 1000 && navigator.onLine) {
@@ -1025,12 +1061,12 @@ export const elevenLabsService = {
 
     try {
       const validateVoiceId = POPULAR_VOICES[0].voice_id;
-      console.log('🔊 [ElevenLabs] 验证密钥：合成最小音频 "Hi" (约 1 字符配额)');
+      console.log(`🔊 [ElevenLabs] 验证密钥：合成最小音频 "Hi" (约 1 字符配额) | [模型] ${modelId}`);
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), VALIDATE_TIMEOUT);
 
-      const response = await fetch(`${API_BASE}/v1/text-to-speech/${validateVoiceId}`, {
+      const response = await fetch(buildSynthesisUrl(validateVoiceId), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1039,8 +1075,7 @@ export const elevenLabsService = {
         },
         body: JSON.stringify({
           text: 'Hi',
-          model_id: DEFAULT_MODEL,
-          output_format: DEFAULT_OUTPUT_FORMAT,
+          model_id: modelId,
         }),
         signal: controller.signal,
       });
@@ -1049,31 +1084,31 @@ export const elevenLabsService = {
 
       if (response.ok) {
         console.log('🔊 [ElevenLabs] /v1/text-to-speech 验证通过 (200 OK)');
-        validationCache = { key: trimmedKey, modelId: DEFAULT_MODEL, valid: true, timestamp: Date.now() };
+        validationCache = { key: trimmedKey, modelId: modelId, valid: true, timestamp: Date.now() };
         return { valid: true };
       }
 
       if (response.status === 401) {
         console.warn('🔊 [ElevenLabs] /v1/text-to-speech 返回 401，密钥无 TTS 权限');
-        validationCache = { key: trimmedKey, modelId: DEFAULT_MODEL, valid: false, timestamp: Date.now() };
+        validationCache = { key: trimmedKey, modelId: modelId, valid: false, timestamp: Date.now() };
         return { valid: false, error: 'API 密钥无效' };
       }
 
       if (response.status === 429) {
         console.log('🔊 [ElevenLabs] 429 限流，密钥有效');
-        validationCache = { key: trimmedKey, modelId: DEFAULT_MODEL, valid: true, timestamp: Date.now() };
+        validationCache = { key: trimmedKey, modelId: modelId, valid: true, timestamp: Date.now() };
         return { valid: true };
       }
 
       if (response.status === 400) {
         console.warn('🔊 [ElevenLabs] /v1/text-to-speech 返回 400，请求参数错误（模型或语音不兼容）');
-        validationCache = { key: trimmedKey, modelId: DEFAULT_MODEL, valid: true, timestamp: Date.now() };
+        validationCache = { key: trimmedKey, modelId: modelId, valid: true, timestamp: Date.now() };
         return { valid: true, error: '请求参数错误，请检查模型设置' };
       }
 
       if (response.status === 422) {
         console.warn('🔊 [ElevenLabs] /v1/text-to-speech 返回 422，语音或模型不兼容，但密钥有效');
-        validationCache = { key: trimmedKey, modelId: DEFAULT_MODEL, valid: true, timestamp: Date.now() };
+        validationCache = { key: trimmedKey, modelId: modelId, valid: true, timestamp: Date.now() };
         return { valid: true, error: '语音或模型不兼容，但密钥有效' };
       }
 
@@ -1122,15 +1157,6 @@ export const elevenLabsService = {
 
   getNetworkQuality(): NetworkQuality {
     return lastNetworkQuality?.quality ?? (networkOnline ? 'good' : 'offline');
-  },
-
-  getPendingRequestCount(): number {
-    return pendingRequests.length;
-  },
-
-  clearPendingRequests(): void {
-    pendingRequests = [];
-    activeSpeakRequests.clear();
   },
 
   async fetchAudioBlob(
@@ -1187,7 +1213,7 @@ export const elevenLabsService = {
     try {
       t.arm(BASE_SPEAK_TIMEOUT);
 
-      const response = await fetch(`${API_BASE}/v1/text-to-speech/${voiceId}`, {
+      const response = await fetch(buildSynthesisUrl(voiceId), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1197,7 +1223,6 @@ export const elevenLabsService = {
         body: JSON.stringify({
           text: trimmedText,
           model_id: model,
-          output_format: DEFAULT_OUTPUT_FORMAT,
         }),
         signal: t.signal,
       });
@@ -1211,9 +1236,9 @@ export const elevenLabsService = {
 
       let blob: Blob;
       t.arm(BODY_READ_TIMEOUT_MS);
-      blob = await response.blob();
+      blob = await readAudioResponse(response);
       t.disarm();
-      console.log(`🔊 [ElevenLabs] fetchAudioBlob: response.blob() | [大小] ${blob.size} | [类型] ${blob.type}`);
+      console.log(`🔊 [ElevenLabs] fetchAudioBlob: 音频已读取 | [大小] ${blob.size} | [类型] ${blob.type}`);
 
       if (!blob || blob.size === 0) {
         console.warn('🔊 [ElevenLabs] fetchAudioBlob: API 返回空音频');

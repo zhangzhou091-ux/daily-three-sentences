@@ -21,6 +21,7 @@ const edgeSpeak = vi.fn();
 const localFindByEnglish = vi.fn();
 const cloudSingle = vi.fn();
 const playBlob = vi.fn();
+const cacheGet = vi.fn();
 
 const state = {
   settings: {} as Record<string, unknown>,
@@ -33,14 +34,31 @@ vi.mock('./ttsCloudCacheService', () => ({
     downloadByPathDetailed: (...args: unknown[]) => downloadDetailed(...args),
     downloadViaPublicUrl: (...args: unknown[]) => downloadPublic(...args),
     verifyFileExistsDetailed: (...args: unknown[]) => verifyDetailed(...args),
-    clearSentenceAudioMetadata: (...args: unknown[]) => clearMetadata(...args),
+    // 真实实现是 async，总会返回 Promise；替身同步返回 undefined 会让后面的 .catch 抛错
+    clearSentenceAudioMetadata: async (...args: unknown[]) => { clearMetadata(...args); },
     downloadByPath: (...args: unknown[]) => downloadByPath(...args),
     getAnyEngine: vi.fn(async () => null),
   },
 }));
 
+// 登记查询默认走真实实现；只有「守卫内部意外出错」的用例会让它抛错，用来冲进守卫最外层的 catch
+vi.mock('./cloudAudioPaths', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./cloudAudioPaths')>();
+  return { ...actual, lookupCloudAudioPaths: vi.fn(actual.lookupCloudAudioPaths) };
+});
+
 vi.mock('./elevenLabsService', () => ({
   getModelIdForEngine: () => 'eleven_multilingual_v2',
+  // 与真实实现保持一致：按路径找旧录音时要把每个模型的路径都找一遍
+  EL_MODEL_VARIANTS: ['eleven_v3', 'eleven_multilingual_v2', 'eleven_v4'],
+  // 与真实实现保持一致：geminiService 用它判断「是否 ElevenLabs 系引擎」
+  isElevenLabsEngine: (engine: string) =>
+    engine === 'elevenlabs' || engine === 'eleven_multilingual_v2' || engine === 'eleven_v4',
+  getElevenLabsEngineLabel: (engine: string) => {
+    if (engine === 'eleven_multilingual_v2') return 'ElevenLabs Multilingual V2';
+    if (engine === 'eleven_v4') return 'ElevenLabs v4';
+    return 'ElevenLabs';
+  },
   elevenLabsService: {
     getDefaultVoiceId: () => 'voice-el',
     getDefaultVoice: () => 'voice-el',
@@ -91,7 +109,7 @@ vi.mock('./dbService', () => ({
 }));
 
 vi.mock('./elevenLabsCacheService', () => ({
-  elevenLabsCacheService: { get: vi.fn(async () => null), findByText: vi.fn(async () => null), put: vi.fn() },
+  elevenLabsCacheService: { get: (...args: unknown[]) => cacheGet(...args), findByText: vi.fn(async () => null), put: vi.fn() },
 }));
 
 vi.mock('./cryptoService', () => ({
@@ -112,8 +130,10 @@ vi.mock('./supabaseService', () => ({
   },
 }));
 
-import { geminiService, CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './geminiService';
-import { generateHashAudioPath } from './cloudAudioPaths';
+import { geminiService, CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR, CLOUD_AUDIO_UNCONFIRMED_ERROR } from './geminiService';
+import { generateHashAudioPath, lookupCloudAudioPaths } from './cloudAudioPaths';
+
+const lookupPaths = vi.mocked(lookupCloudAudioPaths);
 
 const EL_PATH = 'elevenlabs/v2/sentence.wav';
 const AUDIO = new Blob(['audio'], { type: 'audio/wav' });
@@ -121,6 +141,9 @@ const AUDIO = new Blob(['audio'], { type: 'audio/wav' });
 /** 当前测试设置下（ ElevenLabs 选型、默认音色、模型 eleven_multilingual_v2 ）按哈希推算的路径 */
 const hashElPath = (text: string) => generateHashAudioPath(text, 'voice-el', 'elevenlabs', 'eleven_multilingual_v2');
 const hashMmPath = (text: string) => generateHashAudioPath(text, 'voice-mm', 'minimax');
+/** 同一句在另外两个 ElevenLabs 模型下的哈希路径（旧录音可能是它们生成的） */
+const hashElV3Path = (text: string) => generateHashAudioPath(text, 'voice-el', 'elevenlabs', 'eleven_v3');
+const hashElV4Path = (text: string) => generateHashAudioPath(text, 'voice-el', 'elevenlabs', 'eleven_v4');
 
 /**
  * 播放被浏览器拒绝的 Audio 桩（jsdom 没有 Audio）：
@@ -219,25 +242,77 @@ describe('播放守卫 › HEAD-blocked（第 4 项）', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
   });
 
-  it('探测无法确认（unknown）→ 放行生成（fail-open，不制造静音）', async () => {
+  it('登记在手 + 下载全部失败 + 探测无法确认（unknown）→ 不生成（分不清是取不回还是登记是孤儿），不清登记', async () => {
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
     verifyDetailed.mockResolvedValue('unknown');
 
     const result = await geminiService.speak('Sentence whose existence cannot be confirmed');
 
-    expect(result).toEqual({ success: true });
-    expect(elSpeak).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(elFetch).not.toHaveBeenCalled();
     expect(clearMetadata).not.toHaveBeenCalled();
   });
 
-  it('探测本身抛异常 → 按 unknown 放行，守卫不崩', async () => {
+  it('探测本身抛异常 → 按无法确认处理，守卫不崩，不生成', async () => {
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
     verifyDetailed.mockRejectedValue(new TypeError('Failed to fetch'));
 
     const result = await geminiService.speak('Sentence whose probe throws');
 
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(clearMetadata).not.toHaveBeenCalled();
+  });
+
+  it('登记在手 + 探测无法确认 + 免费引擎（EdgeTTS）→ 照常生成，拦截只会白白制造静音', async () => {
+    state.settings.ttsEngine = 'edgeTts';
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const result = await geminiService.speak('Edge TTS sentence whose probe is unknown');
+
+    expect(result).toEqual({ success: true });
+    expect(edgeSpeak).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('登记在手 + 探测无法确认 → 取音频（fetchAudioBlob）返回 null，不调合成接口', async () => {
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const blob = await geminiService.fetchAudioBlob('Fetch blob whose probe is unknown');
+
+    expect(blob).toBeNull();
+    expect(elFetch).not.toHaveBeenCalled();
+    expect(mmFetch).not.toHaveBeenCalled();
+  });
+
+  it('拦截记忆：登记在手被「无法确认」拦下后，同一句 30 秒内再次进入 → 立即返回，不重复下载', async () => {
+    const text = 'Registered sentence remembered as unconfirmed';
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const first = await geminiService.speak(text);
+    const downloadsAfterFirst = downloadDetailed.mock.calls.length;
+    const second = await geminiService.speak(text);
+
+    expect(first).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(second).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(downloadsAfterFirst).toBeGreaterThan(0);
+    expect(downloadDetailed).toHaveBeenCalledTimes(downloadsAfterFirst);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('登记在手 + 下载全部失败 + 探测确认不存在 → 清陈旧元数据后放行（合法自愈不被误伤）', async () => {
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('notFound');
+
+    const result = await geminiService.speak('Registered sentence whose probe confirms it is gone');
+
     expect(result).toEqual({ success: true });
     expect(elSpeak).toHaveBeenCalledTimes(1);
+    expect(clearMetadata).toHaveBeenCalledWith('Registered sentence whose probe confirms it is gone', 'elevenlabs');
   });
 
   it('确认孤儿（404）→ 清陈旧元数据后放行（合法自愈），不做存在性探测', async () => {
@@ -321,17 +396,163 @@ describe('播放守卫 › HEAD-blocked（第 4 项）', () => {
     expect(edgeSpeak).toHaveBeenCalledTimes(1);
   });
 
-  it('离线 → 不进守卫（无可确认），维持原行为', async () => {
-    const onLineSpy = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  // ── 触发控制：只有「在线 + 已确认本地和云端都没有」才允许生成 ──
+
+  const goOffline = () => vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+
+  it('离线 + 计费引擎 → 不生成，且不发任何云端请求（查登记、下载、探测都没有）', async () => {
+    goOffline();
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
     verifyDetailed.mockResolvedValue('exists');
 
-    const result = await geminiService.speak('Offline sentence');
+    const started = Date.now();
+    const result = await geminiService.speak('Offline sentence with cloud audio');
 
-    expect(result).toEqual({ success: true });
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(elFetch).not.toHaveBeenCalled();
+    expect(cloudSingle).not.toHaveBeenCalled();
+    expect(downloadByPath).not.toHaveBeenCalled();
     expect(downloadDetailed).not.toHaveBeenCalled();
     expect(verifyDetailed).not.toHaveBeenCalled();
-    onLineSpy.mockRestore();
+    // 立即提示，不空等任何网络预算
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it.each(['elevenlabs', 'eleven_multilingual_v2', 'eleven_v4', 'minimax'] as const)(
+    '离线 + 计费引擎（%s）→ 不生成',
+    async (engine) => {
+      goOffline();
+      state.settings.ttsEngine = engine;
+      localFindByEnglish.mockResolvedValue(null);
+      cloudSingle.mockResolvedValue({ data: null, error: null });
+
+      const result = await geminiService.speak(`Offline sentence for ${engine}`);
+
+      expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+      expect(elSpeak).not.toHaveBeenCalled();
+      expect(mmSpeak).not.toHaveBeenCalled();
+      expect(cloudSingle).not.toHaveBeenCalled();
+    },
+  );
+
+  it('离线 + 本地有缓存 → 照常播本地录音，不生成、不发云端请求', async () => {
+    goOffline();
+    cacheGet.mockResolvedValueOnce(AUDIO);
+    state.playerActivated = true;
+    playBlob.mockResolvedValue(undefined);
+
+    const result = await geminiService.speak('Offline sentence with local cache');
+
+    expect(result).toEqual({ success: true });
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(cloudSingle).not.toHaveBeenCalled();
+    expect(downloadDetailed).not.toHaveBeenCalled();
+  });
+
+  it('离线 + 免费引擎（EdgeTTS）→ 不受触发控制影响，照常生成', async () => {
+    goOffline();
+    state.settings.ttsEngine = 'edgeTts';
+
+    const result = await geminiService.speak('Offline sentence read by Edge TTS');
+
+    expect(result).toEqual({ success: true });
+    expect(edgeSpeak).toHaveBeenCalledTimes(1);
+  });
+
+  it('离线拦截不记 30 秒记忆：联网后同一句立即正常走守卫，有旧录音就播旧的', async () => {
+    const text = 'Offline first then online again';
+    const offlineSpy = goOffline();
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    const first = await geminiService.speak(text);
+    expect(first).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+
+    // 只还原离线状态，其余替身保持不变
+    offlineSpy.mockRestore();
+    downloadDetailed.mockResolvedValue({ blob: AUDIO });
+    state.playerActivated = true;
+    playBlob.mockResolvedValue(undefined);
+    const second = await geminiService.speak(text);
+
+    expect(second).toEqual({ success: true });
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('离线 + 不久前已被「云端已有」拦截过 → 同样不生成，不重复下载探测', async () => {
+    const text = 'Blocked first, then offline';
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('exists');
+    await geminiService.speak(text);
+    const downloads = downloadDetailed.mock.calls.length;
+
+    goOffline();
+    const again = await geminiService.speak(text);
+
+    expect(again.success).toBe(false);
+    expect(downloadDetailed.mock.calls.length).toBe(downloads);
+    expect(verifyDetailed).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('离线 + 取音频（fetchAudioBlob）→ 返回 null，不调合成接口、不发云端请求', async () => {
+    goOffline();
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+
+    const blob = await geminiService.fetchAudioBlob('Fetch blob while offline');
+
+    expect(blob).toBeNull();
+    expect(elFetch).not.toHaveBeenCalled();
+    expect(mmFetch).not.toHaveBeenCalled();
+    expect(cloudSingle).not.toHaveBeenCalled();
+    expect(downloadByPath).not.toHaveBeenCalled();
+  });
+
+  it('守卫入口的离线保险：前面的短路判断时在线、走到守卫时已离线 → 守卫内不下载、不探测、不生成', async () => {
+    // 第一次读 navigator.onLine（缓存阶段的短路）还是在线，之后都离线。
+    // 缓存阶段照常查了一次登记、试了一次下载（那时还在线），守卫入口把后面的步骤全部拦住
+    let reads = 0;
+    vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => reads++ === 0);
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+
+    const result = await geminiService.speak('Goes offline right before the guard');
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(downloadDetailed).not.toHaveBeenCalled();
+    expect(verifyDetailed).not.toHaveBeenCalled();
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('守卫内部意外出错 → 按「无法确认」处理，计费引擎不生成，并记 30 秒记忆', async () => {
+    // 让守卫里的一步直接抛错：一次朗读会查两次登记（缓存阶段一次、守卫里一次），
+    // 缓存阶段那次失败会被吞掉，守卫里这次冲到最外层的 catch。用 Once，不外溢到后面的用例
+    const boom = new Error('unexpected guard failure');
+    lookupPaths.mockRejectedValueOnce(boom);
+    lookupPaths.mockRejectedValueOnce(boom);
+
+    const first = await geminiService.speak('Guard blows up internally');
+    const second = await geminiService.speak('Guard blows up internally');
+
+    expect(first).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(second).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    // 第一次朗读查了两次登记；第二次朗读只有缓存阶段查了一次（这次查得通），守卫命中 30 秒记忆没再查
+    expect(lookupPaths).toHaveBeenCalledTimes(3);
+    expect(downloadDetailed).not.toHaveBeenCalled();
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('守卫内部意外出错 + 免费引擎（EdgeTTS）→ 照常生成', async () => {
+    state.settings.ttsEngine = 'edgeTts';
+    const boom = new Error('unexpected guard failure');
+    lookupPaths.mockRejectedValueOnce(boom);
+    lookupPaths.mockRejectedValueOnce(boom);
+
+    const result = await geminiService.speak('Guard blows up internally on Edge TTS');
+
+    expect(result).toEqual({ success: true });
+    expect(edgeSpeak).toHaveBeenCalledTimes(1);
   });
 
   it('本地与云端都没有音频登记 → 无从确认，直接放行，不发任何下载/探测', async () => {
@@ -346,16 +567,30 @@ describe('播放守卫 › HEAD-blocked（第 4 项）', () => {
     expect(verifyDetailed).not.toHaveBeenCalled();
   });
 
-  it("本地 'pending' 占位符不是真实路径 → 不按它下载，改按哈希路径找；找不到则放行，不误拦截", async () => {
+  it("本地 'pending' 占位符不是真实路径 → 不按它下载，改按哈希路径找；确认找不到则放行，不误拦截", async () => {
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: 'pending', ttsAudioPathMm: null });
+    downloadDetailed.mockResolvedValue({ notFound: true });
 
     const result = await geminiService.speak('Sentence with pending placeholder');
 
     expect(result).toEqual({ success: true });
     expect(elSpeak).toHaveBeenCalledTimes(1);
+    expect(downloadDetailed.mock.calls.length).toBeGreaterThan(0);
     expect(downloadDetailed.mock.calls.every(([path]) => path !== 'pending')).toBe(true);
     expect(clearMetadata).not.toHaveBeenCalled();
   }, 10000);
+
+  it("本地 'pending' 占位符 + 哈希路径下载全部失败 + 探测无法确认 → 同样不生成（文件可能已上传、只是这次问不出来）", async () => {
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: 'pending', ttsAudioPathMm: null });
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const result = await geminiService.speak('Pending sentence whose probes are unknown');
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(downloadDetailed.mock.calls.every(([path]) => path !== 'pending')).toBe(true);
+    expect(clearMetadata).not.toHaveBeenCalled();
+  });
 
   it('fetchAudioBlob 被拦截 → 返回 null，不调任何合成接口', async () => {
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
@@ -686,17 +921,93 @@ describe('登记路径拿不到 › 按哈希路径再找一遍（查询失败 /
     expect(elSpeak).not.toHaveBeenCalled();
   });
 
-  it('哈希路径 404 → 放行，且不清登记（登记列可能是别的音色下的有效路径）', async () => {
+  it('旧录音是别的 ElevenLabs 模型生成的 → 也能按路径取回，不调合成接口（当前模型排第一）', async () => {
+    const text = 'Sentence recorded under another ElevenLabs model';
+    cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
+    downloadDetailed.mockImplementation(async (path: string) => (
+      path === hashElV3Path(text) ? { blob: AUDIO } : { notFound: true }
+    ));
+    playBlob.mockResolvedValue(undefined);
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: true });
+    // 先试当前模型（eleven_multilingual_v2）的路径，没有；再在 v3 的路径上找到，后面的不再试
+    expect(downloadDetailed.mock.calls.map(([path]) => path)).toEqual([hashElPath(text), hashElV3Path(text)]);
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('登记查不到 + 按路径找过的文件都不存在 → 计费引擎不生成（分不清是新句子还是旧录音没查到），不清登记', async () => {
+    const text = 'Sentence whose registration lookup fails and no file is found';
     cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
     downloadDetailed.mockResolvedValue({ notFound: true });
 
-    const result = await geminiService.speak(TEXT);
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    // ElevenLabs 三个模型的路径各一条 + MiniMax 一条；404 是确定结论，不重试、不探测
+    expect(downloadDetailed.mock.calls.map(([path]) => path)).toEqual([
+      hashElPath(text), hashElV3Path(text), hashElV4Path(text), hashMmPath(text),
+    ]);
+    expect(downloadPublic).not.toHaveBeenCalled();
+    expect(verifyDetailed).not.toHaveBeenCalled();
+    expect(clearMetadata).not.toHaveBeenCalled();
+  });
+
+  it('登记查不到 + 下载全部失败 + 探测也无法确认 → 同样不生成', async () => {
+    const text = 'Sentence whose registration lookup fails and probes are unknown';
+    cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(clearMetadata).not.toHaveBeenCalled();
+  });
+
+  it('登记查不到 + 没找到录音 + 免费引擎（EdgeTTS）→ 照常生成，拦截只会白白制造静音', async () => {
+    const text = 'Edge TTS sentence whose registration lookup fails';
+    state.settings.ttsEngine = 'edgeTts';
+    edgeSpeak.mockResolvedValue({ success: true });
+    cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
+    downloadDetailed.mockResolvedValue({ notFound: true });
+
+    const result = await geminiService.speak(text);
 
     expect(result).toEqual({ success: true });
-    expect(elSpeak).toHaveBeenCalledTimes(1);
-    expect(downloadDetailed).toHaveBeenCalledTimes(2);
-    expect(clearMetadata).not.toHaveBeenCalled();
-    expect(verifyDetailed).not.toHaveBeenCalled();
+    expect(edgeSpeak).toHaveBeenCalledTimes(1);
+  });
+
+  it('拦截记忆：登记查不到被拦后，同一句 30 秒内再次进入 → 立即返回，不重复下载', async () => {
+    const text = 'Sentence remembered as unconfirmed';
+    cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
+    downloadDetailed.mockResolvedValue({ notFound: true });
+
+    const first = await geminiService.speak(text);
+    const downloadsAfterFirst = downloadDetailed.mock.calls.length;
+    const second = await geminiService.speak(text);
+
+    expect(first).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(second).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(downloadsAfterFirst).toBeGreaterThan(0);
+    expect(downloadDetailed).toHaveBeenCalledTimes(downloadsAfterFirst);
+    expect(elSpeak).not.toHaveBeenCalled();
+  });
+
+  it('取音频（fetchAudioBlob）遇到登记查不到 + 没找到录音 → 返回 null，不调任何合成接口', async () => {
+    const text = 'Fetch blob path whose registration lookup fails';
+    cloudSingle.mockResolvedValue({ data: null, error: NETWORK_ERROR });
+    downloadDetailed.mockResolvedValue({ notFound: true });
+
+    const blob = await geminiService.fetchAudioBlob(text);
+
+    expect(blob).toBeNull();
+    expect(elFetch).not.toHaveBeenCalled();
+    expect(mmFetch).not.toHaveBeenCalled();
+    expect(elSpeak).not.toHaveBeenCalled();
   });
 
   it('哈希路径下载全败、探测确认存在 → 拦截，不调合成接口', async () => {
@@ -760,7 +1071,7 @@ describe('登记路径下载的预算（弱网）', () => {
     cloudSingle.mockResolvedValue({ data: null, error: null });
     elSpeak.mockResolvedValue({ success: true });
     elFetch.mockResolvedValue(AUDIO);
-    // 探测「无法确认」→ 守卫放行，调合成接口
+    // 探测「无法确认」→ 守卫不放行计费引擎（见下方各用例的单独设置）
     verifyDetailed.mockResolvedValue('unknown');
     localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
   });
@@ -772,6 +1083,9 @@ describe('登记路径下载的预算（弱网）', () => {
 
   it('播放第一步的登记路径下载卡住 → 10 秒后被切断，进入下一步', async () => {
     vi.useFakeTimers();
+    // 守卫里探测确认文件不在 → 清登记后合法放行。这里只验证「到点被切断并进入守卫」，
+    // 所以给一个明确结论；探测无法确认时不放行，由「HEAD-blocked」那组用例覆盖
+    verifyDetailed.mockResolvedValue('notFound');
     downloadByPath.mockImplementation(hangingDownload(null));
 
     const r = await drive(geminiService.speak('Registered path hangs on speak'), 30000);
@@ -782,15 +1096,18 @@ describe('登记路径下载的预算（弱网）', () => {
     expect(downloadByPath).toHaveBeenCalledTimes(1);
     expect(downloadByPath.mock.calls[0][0]).toBe(EL_PATH);
     expect(downloadByPath.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
-    // 之后照常进入播放守卫（3 轮下载 + 探测）并放行
+    // 之后照常进入播放守卫（3 轮下载 + 探测）
     expect(r.value).toEqual({ success: true });
     expect(downloadDetailed).toHaveBeenCalledTimes(3);
     expect(verifyDetailed).toHaveBeenCalledTimes(1);
+    expect(clearMetadata).toHaveBeenCalledWith('Registered path hangs on speak', 'elevenlabs');
     expect(elSpeak).toHaveBeenCalledTimes(1);
   });
 
   it('取音频的登记路径下载卡住 → 10 秒后被切断，进入下一步', async () => {
     vi.useFakeTimers();
+    // 同上：探测给明确结论（文件不在 → 清登记后合法放行），只验证到点切断并进入守卫
+    verifyDetailed.mockResolvedValue('notFound');
     downloadByPath.mockImplementation(hangingDownload(null));
 
     const r = await drive(geminiService.fetchAudioBlob('Registered path hangs on fetch'), 30000);
@@ -801,6 +1118,7 @@ describe('登记路径下载的预算（弱网）', () => {
     expect(downloadByPath.mock.calls[0][0]).toBe(EL_PATH);
     expect(downloadByPath.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
     expect(downloadDetailed).toHaveBeenCalledTimes(3);
+    expect(verifyDetailed).toHaveBeenCalledTimes(1);
     expect(r.value).toBe(AUDIO);
     expect(elFetch).toHaveBeenCalledTimes(1);
   });
@@ -818,9 +1136,11 @@ describe('登记路径下载的预算（弱网）', () => {
 
     const result = await geminiService.speak('Registered path download fails');
 
-    expect(result).toEqual({ success: true });
+    // 失败结果没被当成音频；进入守卫后下载全败、探测无法确认 → 计费引擎不生成
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
     expect(downloadByPath).toHaveBeenCalledTimes(1);
     expect(playBlob).not.toHaveBeenCalled();
-    expect(elSpeak).toHaveBeenCalledTimes(1);
+    expect(verifyDetailed).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
   });
 });
