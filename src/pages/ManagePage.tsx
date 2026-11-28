@@ -260,7 +260,10 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
     }
   }, [onUpdate, showToast]);
 
-  const generateSentenceAudio = useCallback(async (sentence: Sentence, engine: 'elevenlabs' | 'minimax') => {
+  // 第二层去重（第一层在列表组件，按句子同步拦截）：记录正在生成的句子 id
+  const generatingIdsRef = useRef(new Set<string>());
+
+  const runGenerateSentenceAudio = useCallback(async (sentence: Sentence, engine: 'elevenlabs' | 'minimax') => {
     // L1 守卫:本地元数据快速拦截(同步,无网络开销)
     // 修复 2:'pending' 是上次生成未完成的本地占位符(云端大概率无文件),与真实路径分开提示
     const hasRealPath = (v?: string) => !!v && v !== 'pending';
@@ -300,6 +303,11 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
 
     try {
       let blob: Blob | null = null;
+      // 合成请求被超时预算切断时置真，用来区分「超时」和「其他失败」
+      let timedOut = false;
+      const onTimeout = () => {
+        timedOut = true;
+      };
 
       if (engine === 'elevenlabs') {
         const apiKey = settings.elevenLabsApiKey;
@@ -309,7 +317,7 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
         }
         const voiceId = settings.elevenLabsVoiceId || elevenLabsService.getDefaultVoiceId();
         // L3 守卫:服务层兜底(防 L2 与 fetchAudioBlob 之间的竞态)
-        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true });
+        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true, onTimeout });
       } else {
         const { minimaxTtsService } = await import('../services/minimaxTtsService');
         const apiKey = settings.minimaxApiKey || '';
@@ -318,7 +326,7 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
           return;
         }
         const voiceId = settings.minimaxVoiceId || minimaxTtsService.getDefaultVoiceId();
-        blob = await minimaxTtsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true });
+        blob = await minimaxTtsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true, onTimeout });
       }
 
       if (blob) {
@@ -327,6 +335,8 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
         await storageService.markSentenceAudioPending(sentence.id, field).catch(() => {});
         showToast('🔊 语音生成成功', 'success');
         await onUpdate();
+      } else if (timedOut) {
+        showToast('网络慢，生成超时，请稍后重试', 'error');
       } else {
         // L3 兜底拦截也会落到这里,极少数竞态下用户重试时 L2 会给出准确提示
         showToast('语音生成失败，请检查 API Key 和网络连接', 'error');
@@ -336,6 +346,17 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       showToast(`语音生成失败: ${msg}`, 'error');
     }
   }, [onUpdate, showToast]);
+
+  const generateSentenceAudio = useCallback(async (sentence: Sentence, engine: 'elevenlabs' | 'minimax') => {
+    if (generatingIdsRef.current.has(sentence.id)) return;
+    generatingIdsRef.current.add(sentence.id);
+    try {
+      await runGenerateSentenceAudio(sentence, engine);
+    } finally {
+      // 生成函数里有多个提前 return，全部经过这里，该句之后才能再次生成
+      generatingIdsRef.current.delete(sentence.id);
+    }
+  }, [runGenerateSentenceAudio]);
 
   const editSentence = useCallback(async (sentence: Sentence, english: string, chinese: string, tags: string[]) => {
     try {

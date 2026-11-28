@@ -10,6 +10,10 @@
 import { supabaseService } from './supabaseService';
 import { dbService } from './dbService';
 import type { TTSEngineType } from './ttsCloudCacheService';
+import { runWithTimeoutSignal } from './ttsTimeout';
+
+/** 云端登记查询的预算（毫秒），与下载同口径；超时按「无法确认」处理 */
+const LOOKUP_TIMEOUT_MS = 10000;
 
 export type CloudAudioPathLookup =
   | { status: 'found'; pathEl: string | null; pathMm: string | null }
@@ -77,18 +81,23 @@ export const lookupCloudAudioPaths = async (text: string): Promise<CloudAudioPat
   } catch { /* 本地查询失败 → 降级查云端 */ }
 
   if (!supabaseService.client) return { status: 'none' };
+  const client = supabaseService.client;
 
   try {
-    const client = supabaseService.client;
-    const userName = supabaseService.userName;
-    const base = client
-      .from('sentences')
-      .select('tts_audio_path_el, tts_audio_path_mm')
-      .ilike('english', escapeLikePattern(trimmedText))
-      .limit(1);
-    const { data, error } = userName
-      ? await base.eq('username', userName).single()
-      : await base.single();
+    // 预算 10 秒：原先网络断掉时要等包装器的 30 秒，响应头到了、数据卡住时没有上限。
+    // 请求被中止时 PostgREST 返回 error.code !== 'PGRST116' 的结果 → 下面的判断归 unconfirmed
+    const { data, error } = await runWithTimeoutSignal(LOOKUP_TIMEOUT_MS, async signal => {
+      const base = client
+        .from('sentences')
+        .select('tts_audio_path_el, tts_audio_path_mm')
+        .ilike('english', escapeLikePattern(trimmedText))
+        .limit(1)
+        .abortSignal(signal);
+      // 查询链返回的是「类 Promise」对象：回调写成 async 并 await 后再返回，类型才对
+      return supabaseService.userName
+        ? await base.eq('username', supabaseService.userName).single()
+        : await base.single();
+    });
 
     if (error && error.code !== 'PGRST116') {
       console.warn(`🔊 [CloudAudioPaths] 云端元数据查询失败(无法确认) | [文本] ${trimmedText.slice(0, 30)}`, error.message);

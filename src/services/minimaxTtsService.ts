@@ -7,6 +7,7 @@ const IOS_PLAYBACK_DELAY = 200;
 
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import { BODY_READ_TIMEOUT_MS, CLOUD_DOWNLOAD_TIMEOUT_MS, createPhasedTimeout, runWithTimeoutSignal } from './ttsTimeout';
 import { isIOSAudio } from './audioUnlockService';
 
 export interface MiniMaxVoice {
@@ -636,6 +637,8 @@ export const minimaxTtsService = {
 
     const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
+    // 分段计时：声明在 try 之外，catch / finally 里读得到。响应头一段、读数据一段各自计时
+    const t = createPhasedTimeout();
     try {
       const cachedBlob = await getCachedAudio(trimmedText, voiceId);
       if (cachedBlob) {
@@ -664,7 +667,9 @@ export const minimaxTtsService = {
         return { success: false, error: '当前处于离线状态，且无可用缓存。请连接网络后重试' };
       }
 
-      const cloudBlob = await ttsCloudCacheService.get(trimmedText, voiceId, 'minimax');
+      const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+        ttsCloudCacheService.get(trimmedText, voiceId, 'minimax', undefined, signal)
+      );
       if (cloudBlob) {
         console.log(`🔊 [MiniMax] 云端缓存命中，下载播放 | [语音] ${voiceId}`);
         setCachedAudio(trimmedText, voiceId, cloudBlob).then(() => {
@@ -683,10 +688,9 @@ export const minimaxTtsService = {
 
       console.log(`🔊 [MiniMax] 本地/云端缓存均未命中，请求合成 | [语音] ${voiceId} | [文本] ${trimmedText.slice(0, 40)}...`);
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), SPEAK_TIMEOUT);
-
       let response: Response;
+      // 响应头一段
+      t.arm(SPEAK_TIMEOUT);
       try {
         response = await fetch(`${API_BASE}/v1/t2a_v2`, {
           method: 'POST',
@@ -713,10 +717,10 @@ export const minimaxTtsService = {
             language_boost: 'auto',
             output_format: 'hex',
           }),
-          signal: controller.signal,
+          signal: t.signal,
         });
       } catch (fetchErr) {
-        clearTimeout(timeoutId);
+        t.disarm();
         if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
           return { success: false, error: '请求超时，请检查网络连接后重试' };
         }
@@ -726,20 +730,26 @@ export const minimaxTtsService = {
         }
         return { success: false, error: `网络错误: ${msg}` };
       } finally {
-        clearTimeout(timeoutId);
+        t.disarm();
       }
 
       if (!response.ok) {
         let errorMessage = `MiniMax API 错误 (${response.status})`;
+        // 错误体也是「读数据」：同样给预算
+        let errorData: { base_resp?: { status_msg?: string }; message?: string } | null = null;
+        t.arm(BODY_READ_TIMEOUT_MS);
         try {
-          const errorData = await response.json();
-          if (errorData?.base_resp?.status_msg) {
-            errorMessage = errorData.base_resp.status_msg;
-          } else if (errorData?.message) {
-            errorMessage = errorData.message;
-          }
+          errorData = await response.json();
         } catch {
           // ignore parse error
+        }
+        t.disarm();
+        // 读错误体被中止会被上面的 catch 吞掉：不补这一句用户看到的是「API 错误（状态码）」而不是超时
+        if (t.isTimedOut()) return { success: false, error: '请求超时，请检查网络连接后重试' };
+        if (errorData?.base_resp?.status_msg) {
+          errorMessage = errorData.base_resp.status_msg;
+        } else if (errorData?.message) {
+          errorMessage = errorData.message;
         }
 
         if (response.status === 401) {
@@ -754,7 +764,14 @@ export const minimaxTtsService = {
         return { success: false, error: errorMessage };
       }
 
-      const result = await response.json();
+      // 读数据一段：响应头到了之后，数据卡住最多等 BODY_READ_TIMEOUT_MS
+      let result: Awaited<ReturnType<Response['json']>>;
+      t.arm(BODY_READ_TIMEOUT_MS);
+      try {
+        result = await response.json();
+      } finally {
+        t.disarm();
+      }
 
       if (result?.base_resp?.status_code !== 0) {
         const errMsg = result?.base_resp?.status_msg || 'MiniMax API 返回错误';
@@ -791,9 +808,13 @@ export const minimaxTtsService = {
       await playAudioBlob(audioBlob, loop, rate);
       return { success: true };
     } catch (err) {
+      // 读数据被预算砍断：归「请求超时」
+      if (t.isTimedOut()) return { success: false, error: '请求超时，请检查网络连接后重试' };
       const msg = err instanceof Error ? err.message : String(err);
       console.error('🔊 [MiniMax] 合成失败:', msg);
       return { success: false, error: msg };
+    } finally {
+      t.disarm();
     }
   },
 
@@ -828,10 +849,10 @@ export const minimaxTtsService = {
       return { valid: false, error: '请输入 MiniMax API 密钥' };
     }
 
+    const t = createPhasedTimeout();
     try {
       console.log('🔊 [MiniMax] 验证 API 密钥...');
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), VALIDATE_TIMEOUT);
+      t.arm(VALIDATE_TIMEOUT);
 
       const response = await fetch(`${API_BASE}/v1/t2a_v2`, {
         method: 'POST',
@@ -858,13 +879,19 @@ export const minimaxTtsService = {
           language_boost: 'auto',
           output_format: 'hex',
         }),
-        signal: controller.signal,
+        signal: t.signal,
       });
 
-      clearTimeout(timeoutId);
+      t.disarm();
 
       if (response.ok) {
-        const result = await response.json();
+        let result: Awaited<ReturnType<Response['json']>>;
+        t.arm(BODY_READ_TIMEOUT_MS);
+        try {
+          result = await response.json();
+        } finally {
+          t.disarm();
+        }
         if (result?.base_resp?.status_code === 0) {
           console.log('🔊 [MiniMax] API 密钥验证通过');
           return { valid: true };
@@ -874,6 +901,7 @@ export const minimaxTtsService = {
       }
 
       let errorMessage = `API 错误 (${response.status})`;
+      t.arm(BODY_READ_TIMEOUT_MS);
       try {
         const errorData = await response.json();
         if (errorData?.base_resp?.status_msg) {
@@ -884,6 +912,9 @@ export const minimaxTtsService = {
       } catch {
         // ignore
       }
+      t.disarm();
+      // 读错误体被中止会被上面的 catch 吞掉：不补这一句用户看到的是「API 错误（状态码）」而不是超时
+      if (t.isTimedOut()) return { valid: false, error: '验证请求超时，请检查网络连接' };
 
       if (response.status === 401) {
         errorMessage = 'API 密钥无效，请检查密钥是否正确';
@@ -904,6 +935,8 @@ export const minimaxTtsService = {
         return { valid: false, error: '无法连接 MiniMax API，请检查网络连接或代理设置' };
       }
       return { valid: false, error: `验证失败: ${msg}` };
+    } finally {
+      t.disarm();
     }
   },
 
@@ -988,7 +1021,7 @@ export const minimaxTtsService = {
     apiKey: string,
     voiceId: string,
     _modelId?: string,
-    options?: { checkCloudFirst?: boolean }
+    options?: { checkCloudFirst?: boolean; onTimeout?: () => void }
   ): Promise<Blob | null> {
     if (!text || !text.trim()) return null;
     if (!apiKey || !apiKey.trim()) return null;
@@ -1022,7 +1055,9 @@ export const minimaxTtsService = {
     } catch { /* ignore */ }
 
     try {
-      const cloudBlob = await ttsCloudCacheService.get(trimmedText, voiceId, 'minimax');
+      const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+        ttsCloudCacheService.get(trimmedText, voiceId, 'minimax', undefined, signal)
+      );
       if (cloudBlob) {
         console.log(`🔊 [MiniMax] fetchAudioBlob: 云端缓存命中 | [语音] ${voiceId}`);
         setCachedAudio(trimmedText, voiceId, cloudBlob).catch(() => {});
@@ -1030,9 +1065,9 @@ export const minimaxTtsService = {
       }
     } catch { /* ignore */ }
 
+    const t = createPhasedTimeout();
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), SPEAK_TIMEOUT);
+      t.arm(SPEAK_TIMEOUT);
 
       const response = await fetch(`${API_BASE}/v1/t2a_v2`, {
         method: 'POST',
@@ -1059,17 +1094,24 @@ export const minimaxTtsService = {
           language_boost: 'auto',
           output_format: 'hex',
         }),
-        signal: controller.signal,
+        signal: t.signal,
       });
 
-      clearTimeout(timeoutId);
+      t.disarm();
 
       if (!response.ok) {
         console.warn(`🔊 [MiniMax] fetchAudioBlob: API 返回 ${response.status}`);
         return null;
       }
 
-      const result = await response.json();
+      // 读数据一段：响应头到了之后，数据卡住最多等 BODY_READ_TIMEOUT_MS
+      let result: Awaited<ReturnType<Response['json']>>;
+      t.arm(BODY_READ_TIMEOUT_MS);
+      try {
+        result = await response.json();
+      } finally {
+        t.disarm();
+      }
 
       if (result?.base_resp?.status_code !== 0) {
         console.warn('🔊 [MiniMax] fetchAudioBlob: API base_resp 错误:', result?.base_resp?.status_msg);
@@ -1101,9 +1143,14 @@ export const minimaxTtsService = {
 
       return audioBlob;
     } catch (err) {
+      if (t.isTimedOut()) {
+        options?.onTimeout?.();
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`🔊 [MiniMax] fetchAudioBlob 失败: ${msg}`);
       return null;
+    } finally {
+      t.disarm();
     }
   },
 };

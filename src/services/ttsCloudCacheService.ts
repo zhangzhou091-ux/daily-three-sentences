@@ -7,6 +7,7 @@ import {
   lookupCloudAudioPaths,
   isRealAudioPath,
 } from './cloudAudioPaths';
+import { CLOUD_DOWNLOAD_TIMEOUT_MS, CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, runWithTimeoutSignal } from './ttsTimeout';
 
 export type TTSEngineType = 'elevenlabs' | 'minimax';
 
@@ -393,11 +394,15 @@ const formatSize = (bytes: number): string => {
 };
 
 export const ttsCloudCacheService = {
+  /**
+   * 按哈希路径下载。signal 可选：调用方的超时预算经它传到底层 fetch，不传时行为与之前完全一致。
+   */
   async get(
     text: string,
     voice: string,
     engine: TTSEngineType,
-    modelId?: string
+    modelId?: string,
+    signal?: AbortSignal
   ): Promise<Blob | null> {
     if (!isSupabaseReady()) {
       return null;
@@ -410,7 +415,7 @@ export const ttsCloudCacheService = {
     try {
       const { data, error } = await client.storage
         .from(BUCKET_NAME)
-        .download(path);
+        .download(path, {}, signal ? { signal } : undefined);
 
       if (error) {
         if (isNotFoundMessage(error.message || '')) {
@@ -465,8 +470,12 @@ export const ttsCloudCacheService = {
     });
   },
 
-  async downloadByPath(storagePath: string): Promise<Blob | null> {
-    const result = await this.downloadByPathDetailed(storagePath);
+  /**
+   * 按路径下载，返回 Blob | null（不存在、网络失败都归 null，不存在「失败结果被当真值」的问题）。
+   * signal 可选：调用方的超时预算经它传到底层 fetch，不传时行为与之前完全一致。
+   */
+  async downloadByPath(storagePath: string, signal?: AbortSignal): Promise<Blob | null> {
+    const result = await this.downloadByPathDetailed(storagePath, signal);
     return 'blob' in result ? result.blob : null;
   },
 
@@ -914,7 +923,10 @@ export const ttsCloudCacheService = {
     // 旧版在此把探测失败折叠成 false → 管理页弱信号下误放行重复生成,这正是该洞的收口点。
     let sawUnknown = false;
     for (const { path, engine } of candidates) {
-      const existence = await this.verifyFileExistsDetailed(path);
+      // 探测内的 HEAD / Range GET 原先没有任何超时。给 6 秒预算；超时归「无法确认」
+      const existence = await runWithTimeoutSignal(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, s =>
+        this.verifyFileExistsDetailed(path, s)
+      ).catch(() => 'unknown' as const);
       if (existence === 'exists') {
         return { exists: true, engine, path };
       }
@@ -960,7 +972,9 @@ export const ttsCloudCacheService = {
       }
 
       for (const { path, engine } of paths) {
-        const blob = await this.downloadByPath(path);
+        const blob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          this.downloadByPath(path, signal)
+        );
         if (blob) {
           console.log(`🔊 [CloudCache] 跨引擎命中 | [${engine}] | [路径] ${path}`);
           return { blob, engine };

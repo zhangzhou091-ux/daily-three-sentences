@@ -26,7 +26,10 @@ vi.mock('./supabaseService', () => ({
         select: () => ({
           ilike: () => ({
             limit: () => ({
-              eq: () => ({ single: () => sentencesSingle() }),
+              // abortSignal：登记查询现在带 10 秒预算，链上多这一环
+              abortSignal: () => ({
+                eq: () => ({ single: () => sentencesSingle() }),
+              }),
             }),
           }),
         }),
@@ -293,5 +296,67 @@ describe('ttsCloudCacheService › downloadByPathDetailed（下载三态 + signa
     storageDownload.mockResolvedValue({ data: new Blob(['abc']), error: null });
     await ttsCloudCacheService.downloadByPathDetailed('elevenlabs/v2/a.wav');
     expect(storageDownload.mock.calls[0][2]).toBeUndefined();
+  });
+});
+
+describe('ttsCloudCacheService › 弱网：get() 的中止信号 + 存在性探测的预算', () => {
+  const TEXT = 'Hello world';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    getPublicUrl.mockReturnValue({ data: { publicUrl: PUBLIC_URL } });
+    localFindByEnglish.mockResolvedValue(null);
+  });
+
+  it('get() 传 signal：桩客户端的 download 收到 { signal }', async () => {
+    storageDownload.mockResolvedValue({ data: new Blob(['abc']), error: null });
+    const controller = new AbortController();
+    const blob = await ttsCloudCacheService.get(TEXT, 'voice-el', 'elevenlabs', 'eleven_multilingual_v2', controller.signal);
+    expect(blob).toBeInstanceOf(Blob);
+    expect(storageDownload.mock.calls[0][2]).toEqual({ signal: controller.signal });
+  });
+
+  it('get() 不传 signal：第三个参数为空，行为不变', async () => {
+    storageDownload.mockResolvedValue({ data: new Blob(['abc']), error: null });
+    const blob = await ttsCloudCacheService.get(TEXT, 'voice-el', 'elevenlabs', 'eleven_multilingual_v2');
+    expect(blob).toBeInstanceOf(Blob);
+    expect(storageDownload.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('downloadByPath 传 signal：原样交给 SDK，返回 blob（失败结果不会被当成成功）', async () => {
+    const controller = new AbortController();
+    const blob = new Blob(['abc']);
+    storageDownload.mockResolvedValueOnce({ data: blob, error: null });
+    expect(await ttsCloudCacheService.downloadByPath('elevenlabs/v2/a.wav', controller.signal)).toEqual(blob);
+    expect(storageDownload.mock.calls[0][2]).toEqual({ signal: controller.signal });
+
+    storageDownload.mockResolvedValueOnce({ data: null, error: { message: 'Failed to fetch' } });
+    expect(await ttsCloudCacheService.downloadByPath('elevenlabs/v2/a.wav', controller.signal)).toBeNull();
+  });
+
+  it('存在性探测卡住：6 秒后被切断，归「无法确认」（error:true），不是永久等待', async () => {
+    vi.useFakeTimers();
+    try {
+      localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: 'elevenlabs/v2/a.wav', ttsAudioPathMm: null });
+      // 探测内的 HEAD 响应头一直不到；请求被中止时以 AbortError 结束（与真实 fetch 一致）
+      vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })));
+
+      const pending = ttsCloudCacheService.checkCloudAudioExists(TEXT);
+      await vi.advanceTimersByTimeAsync(5999);
+      expect(await Promise.race([pending, Promise.resolve('still-pending')])).toBe('still-pending');
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toEqual({ exists: false, error: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

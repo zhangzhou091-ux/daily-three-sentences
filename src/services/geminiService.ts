@@ -16,6 +16,7 @@ import { continuousAudioPlayer } from './continuousAudioPlayer';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { lookupCloudAudioPaths, isRealAudioPath, generateHashAudioPath } from './cloudAudioPaths';
 import { CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import { CLOUD_DOWNLOAD_TIMEOUT_MS, runWithTimeoutSignal } from './ttsTimeout';
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { cryptoService } from './cryptoService';
 import { supabaseService } from './supabaseService';
@@ -621,7 +622,9 @@ const tryUnifiedCacheFirst = async (
 
     if (cloudPathEl) {
       try {
-        const cloudBlob = await ttsCloudCacheService.downloadByPath(cloudPathEl);
+        const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.downloadByPath(cloudPathEl, signal)
+        );
         if (cloudBlob) {
           console.log(`🔊 [缓存] ElevenLabs 云端命中 | [路径] ${cloudPathEl}`);
           syncToLocalCache(trimmedText, cloudBlob, 'elevenlabs', settings);
@@ -632,7 +635,9 @@ const tryUnifiedCacheFirst = async (
     }
     if (cloudPathMm) {
       try {
-        const cloudBlob = await ttsCloudCacheService.downloadByPath(cloudPathMm);
+        const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.downloadByPath(cloudPathMm, signal)
+        );
         if (cloudBlob) {
           console.log(`🔊 [缓存] MiniMax 云端命中 | [路径] ${cloudPathMm}`);
           syncToLocalCache(trimmedText, cloudBlob, 'minimax', settings);
@@ -749,27 +754,6 @@ const isBilledTtsEngine = (engine: TTSEngine): boolean =>
   engine === 'elevenlabs' || engine === 'eleven_multilingual_v2' || engine === 'minimax';
 
 const waitMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-
-/**
- * 带超时的信号：remainingMs ≤ 0 时给一个已中止的信号（请求立即失败，不会发出）。
- * 请求正常结束后立即清定时器——不会在请求成功之后又误触发 abort。
- */
-const runWithTimeoutSignal = async <T>(
-  remainingMs: number,
-  run: (signal: AbortSignal) => Promise<T>
-): Promise<T> => {
-  const controller = new AbortController();
-  if (remainingMs <= 0) {
-    controller.abort();
-    return run(controller.signal);
-  }
-  const timer = setTimeout(() => controller.abort(), remainingMs);
-  try {
-    return await run(controller.signal);
-  } finally {
-    clearTimeout(timer);
-  }
-};
 
 const ALLOW: CloudRecoveryResult = { kind: 'allow' };
 const BLOCKED: CloudRecoveryResult = { kind: 'blocked' };
@@ -1239,7 +1223,9 @@ export const geminiService = {
 
       if (cloudPathEl) {
         try {
-          const cloudBlob = await ttsCloudCacheService.downloadByPath(cloudPathEl);
+          const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.downloadByPath(cloudPathEl, signal)
+        );
           if (cloudBlob) {
             console.log(`🔊 [fetchBlob] ElevenLabs 云端命中 | [路径] ${cloudPathEl}`);
             syncToLocalCache(trimmedText, cloudBlob, 'elevenlabs', settings).catch(() => {});
@@ -1249,7 +1235,9 @@ export const geminiService = {
       }
       if (cloudPathMm) {
         try {
-          const cloudBlob = await ttsCloudCacheService.downloadByPath(cloudPathMm);
+          const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.downloadByPath(cloudPathMm, signal)
+        );
           if (cloudBlob) {
             console.log(`🔊 [fetchBlob] MiniMax 云端命中 | [路径] ${cloudPathMm}`);
             syncToLocalCache(trimmedText, cloudBlob, 'minimax', settings).catch(() => {});

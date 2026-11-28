@@ -103,7 +103,8 @@ vi.mock('./supabaseService', () => ({
     client: {
       from: () => ({
         select: () => ({
-          ilike: () => ({ limit: () => ({ eq: () => ({ single: () => cloudSingle() }) }) }),
+          // abortSignal：登记查询现在带 10 秒预算（2.4b），链上多这一环
+          ilike: () => ({ limit: () => ({ abortSignal: () => ({ eq: () => ({ single: () => cloudSingle() }) }) }) }),
         }),
       }),
     },
@@ -717,5 +718,109 @@ describe('登记路径拿不到 › 按哈希路径再找一遍（查询失败 /
     expect(result).toEqual({ success: true });
     expect(elSpeak).toHaveBeenCalledTimes(1);
     expect(downloadDetailed).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * 弱网：登记路径下载的 10 秒预算。
+ * 修复前这两步下载没有任何超时，数据卡住时会一直等；修复后到点被切断，流程进入下一步（播放守卫）。
+ * 下方用例走假时钟（真实等待要 10 秒以上）。
+ */
+describe('登记路径下载的预算（弱网）', () => {
+  /** 假时钟上推进到 promise 结束，返回结束时相对起点的毫秒数 */
+  const drive = async <T>(p: Promise<T>, withinMs: number): Promise<{ at: number; value: T }> => {
+    const started = Date.now();
+    const state: { at: number; value: T | undefined; error: unknown } = { at: -1, value: undefined, error: undefined };
+    p.then(
+      v => {
+        state.at = Date.now() - started;
+        state.value = v;
+      },
+      e => {
+        state.at = Date.now() - started;
+        state.error = e;
+      }
+    );
+    while (state.at < 0 && Date.now() - started < withinMs) {
+      await vi.advanceTimersByTimeAsync(25);
+    }
+    if (state.at < 0) throw new Error(`${withinMs}ms 内没有结束`);
+    if (state.error !== undefined) throw state.error;
+    return { at: state.at, value: state.value as T };
+  };
+
+  /** 登记路径 10 秒 + 守卫 3 轮失败（退避 500ms + 1500ms）≈ 12 秒 */
+  const REGISTERED_TIMEOUT_MS = 10000;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useElevenLabs();
+    state.playerActivated = false;
+    networkFailsEverything();
+    cloudSingle.mockResolvedValue({ data: null, error: null });
+    elSpeak.mockResolvedValue({ success: true });
+    elFetch.mockResolvedValue(AUDIO);
+    // 探测「无法确认」→ 守卫放行，调合成接口
+    verifyDetailed.mockResolvedValue('unknown');
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: EL_PATH, ttsAudioPathMm: null });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('播放第一步的登记路径下载卡住 → 10 秒后被切断，进入下一步', async () => {
+    vi.useFakeTimers();
+    downloadByPath.mockImplementation(hangingDownload(null));
+
+    const r = await drive(geminiService.speak('Registered path hangs on speak'), 30000);
+
+    expect(r.at).toBeGreaterThanOrEqual(REGISTERED_TIMEOUT_MS);
+    expect(r.at).toBeLessThan(REGISTERED_TIMEOUT_MS + 3000);
+    // 这一步把中止信号传给了下载层，到点由它切断
+    expect(downloadByPath).toHaveBeenCalledTimes(1);
+    expect(downloadByPath.mock.calls[0][0]).toBe(EL_PATH);
+    expect(downloadByPath.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
+    // 之后照常进入播放守卫（3 轮下载 + 探测）并放行
+    expect(r.value).toEqual({ success: true });
+    expect(downloadDetailed).toHaveBeenCalledTimes(3);
+    expect(verifyDetailed).toHaveBeenCalledTimes(1);
+    expect(elSpeak).toHaveBeenCalledTimes(1);
+  });
+
+  it('取音频的登记路径下载卡住 → 10 秒后被切断，进入下一步', async () => {
+    vi.useFakeTimers();
+    downloadByPath.mockImplementation(hangingDownload(null));
+
+    const r = await drive(geminiService.fetchAudioBlob('Registered path hangs on fetch'), 30000);
+
+    expect(r.at).toBeGreaterThanOrEqual(REGISTERED_TIMEOUT_MS);
+    expect(r.at).toBeLessThan(REGISTERED_TIMEOUT_MS + 3000);
+    expect(downloadByPath).toHaveBeenCalledTimes(1);
+    expect(downloadByPath.mock.calls[0][0]).toBe(EL_PATH);
+    expect(downloadByPath.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
+    expect(downloadDetailed).toHaveBeenCalledTimes(3);
+    expect(r.value).toBe(AUDIO);
+    expect(elFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('登记路径下载返回失败结果 → 不进成功分支（失败结果不是音频，不会被当成命中）', async () => {
+    // 用真实的 downloadByPath：「失败结果 → null」的映射就在它里面。
+    // 下载层的三态结果里 { error: true } 也是真值，若映射写错，这里会把它当成音频去播
+    const actual = await vi.importActual<typeof import('./ttsCloudCacheService')>('./ttsCloudCacheService');
+    vi.spyOn(actual.ttsCloudCacheService, 'downloadByPathDetailed').mockResolvedValue({ error: true });
+    downloadByPath.mockImplementation((...args: Parameters<typeof actual.ttsCloudCacheService.downloadByPath>) =>
+      actual.ttsCloudCacheService.downloadByPath(...args)
+    );
+    state.playerActivated = true;
+    playBlob.mockResolvedValue(undefined);
+
+    const result = await geminiService.speak('Registered path download fails');
+
+    expect(result).toEqual({ success: true });
+    expect(downloadByPath).toHaveBeenCalledTimes(1);
+    expect(playBlob).not.toHaveBeenCalled();
+    expect(elSpeak).toHaveBeenCalledTimes(1);
   });
 });

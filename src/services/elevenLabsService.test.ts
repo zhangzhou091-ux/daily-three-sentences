@@ -459,7 +459,8 @@ describe('elevenLabsService - iOS 兼容性修复验证', () => {
 
       await vi.advanceTimersByTimeAsync(200);
       await vi.advanceTimersByTimeAsync(400);
-      await vi.advanceTimersByTimeAsync(100);
+      // 三次重试间隔 200 / 400 / 600ms 递增：三次都失败时要把第三段也推进到
+      await vi.advanceTimersByTimeAsync(600);
 
       const result = await speakPromise;
 

@@ -1,4 +1,4 @@
-import React, { memo, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { memo, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { List, RowComponentProps } from 'react-window';
 import { Sentence } from '../../types';
 import { getSafeTags } from '../../utils/format';
@@ -8,7 +8,8 @@ type TTSEngine = 'elevenlabs' | 'minimax';
 interface SentenceListProps {
   sentences: Sentence[];
   onDeleteAudio?: (sentence: Sentence) => void;
-  onGenerateAudio?: (sentence: Sentence, engine: TTSEngine) => void;
+  /** 生成完成后返回的 Promise：列表靠它判断请求何时结束 */
+  onGenerateAudio?: (sentence: Sentence, engine: TTSEngine) => void | Promise<void>;
   onEdit?: (sentence: Sentence, english: string, chinese: string, tags: string[]) => void;
   /** 单句从云端恢复（覆盖本地） */
   onOverwriteFromCloud?: (sentence: Sentence) => Promise<void> | void;
@@ -38,8 +39,8 @@ interface RowData {
   editZh: string;
   editTags: string;
   audioDeleteConfirmId: string | null;
-  generatingAudioId: string | null;
-  generatingEngine: TTSEngine | null;
+  /** 正在生成语音的句子：句子 id → 引擎。按句子记录，多句可同时生成 */
+  generating: Map<string, TTSEngine>;
   enginePopupId: string | null;
   /** 正在执行云端恢复的句子 ID */
   overwritingFromCloudId: string | null;
@@ -54,7 +55,7 @@ interface RowData {
   cancelEditing: () => void;
   handleSaveEdit: (s: Sentence) => void;
   handleAudioDeleteClick: (s: Sentence) => void;
-  handleGenerateClick: (engine: TTSEngine, s: Sentence) => void;
+  handleGenerateClick: (engine: TTSEngine, s: Sentence) => void | Promise<void>;
   toggleEnginePopup: (id: string) => void;
 }
 
@@ -62,7 +63,7 @@ interface RowData {
 const SentenceRow = memo(({ index, style, ...data }: RowComponentProps<RowData>) => {
   const {
     sentences, editingId, editEn, editZh, editTags,
-    audioDeleteConfirmId, generatingAudioId, generatingEngine, enginePopupId,
+    audioDeleteConfirmId, generating, enginePopupId,
     overwritingFromCloudId,
     onEdit, onDeleteAudio, onGenerateAudio, onOverwriteFromCloud,
     setEditEn, setEditZh, setEditTags,
@@ -157,11 +158,11 @@ const SentenceRow = memo(({ index, style, ...data }: RowComponentProps<RowData>)
               {onDeleteAudio && (
                 <div className="flex items-center justify-between mb-4 px-3 py-2 bg-gray-50 rounded-xl">
                   <div className="flex items-center gap-2">
-                    {generatingAudioId === s.id ? (
+                    {generating.has(s.id) ? (
                       <>
                         <span className="text-[10px]">⏳</span>
                         <span className="text-[10px] font-bold text-amber-700">
-                          {generatingEngine === 'elevenlabs' ? 'ElevenLabs' : 'MiniMax'} 生成中...
+                          {generating.get(s.id) === 'elevenlabs' ? 'ElevenLabs' : 'MiniMax'} 生成中...
                         </span>
                       </>
                     ) : hasAudioCache(s) ? (
@@ -179,7 +180,7 @@ const SentenceRow = memo(({ index, style, ...data }: RowComponentProps<RowData>)
                     )}
                   </div>
                   <div className="flex items-center gap-2 relative">
-                    {generatingAudioId === s.id ? null : onGenerateAudio ? (
+                    {generating.has(s.id) ? null : onGenerateAudio ? (
                       <>
                         {hasAudioCache(s) && (
                           <button
@@ -270,14 +271,15 @@ const SentenceRow = memo(({ index, style, ...data }: RowComponentProps<RowData>)
 
 export const SentenceList: React.FC<SentenceListProps> = memo(({ sentences, onDeleteAudio, onGenerateAudio, onEdit, onOverwriteFromCloud }) => {
   const [audioDeleteConfirmId, setAudioDeleteConfirmId] = useState<string | null>(null);
-  const [generatingAudioId, setGeneratingAudioId] = useState<string | null>(null);
-  const [generatingEngine, setGeneratingEngine] = useState<TTSEngine | null>(null);
+  const [generating, setGenerating] = useState<Map<string, TTSEngine>>(() => new Map());
   const [enginePopupId, setEnginePopupId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editEn, setEditEn] = useState('');
   const [editZh, setEditZh] = useState('');
   const [editTags, setEditTags] = useState('');
   const [overwritingFromCloudId, setOverwritingFromCloudId] = useState<string | null>(null);
+  // 同步去重：状态更新是异步的，同一瞬间连点两次时第二次读到的还是旧状态；ref 不排队，能立刻拦住
+  const inFlightRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (audioDeleteConfirmId) {
@@ -293,20 +295,8 @@ export const SentenceList: React.FC<SentenceListProps> = memo(({ sentences, onDe
     }
   }, [enginePopupId]);
 
-  useEffect(() => {
-    if (!generatingAudioId) return;
-    const sentence = sentences.find(s => s.id === generatingAudioId);
-    if (sentence && hasAudioCache(sentence)) {
-      setGeneratingAudioId(null);
-      setGeneratingEngine(null);
-      return;
-    }
-    const timeout = setTimeout(() => {
-      setGeneratingAudioId(null);
-      setGeneratingEngine(null);
-    }, 30000);
-    return () => clearTimeout(timeout);
-  }, [sentences, generatingAudioId]);
+  // 「生成中」跟随请求本身：请求结束时 handleGenerateClick 的 finally 一定会清掉它。
+  // 原先的 30 秒定时器兜底已去掉——请求卡的各段现在都有各自的超时预算，不会无限等。
 
   const handleAudioDeleteClick = (s: Sentence) => {
     if (audioDeleteConfirmId === s.id) {
@@ -317,11 +307,25 @@ export const SentenceList: React.FC<SentenceListProps> = memo(({ sentences, onDe
     }
   };
 
-  const handleGenerateClick = (engine: TTSEngine, s: Sentence) => {
+  const handleGenerateClick = async (engine: TTSEngine, s: Sentence) => {
     setEnginePopupId(null);
-    setGeneratingAudioId(s.id);
-    setGeneratingEngine(engine);
-    onGenerateAudio?.(s, engine);
+    if (inFlightRef.current.has(s.id)) return;
+    inFlightRef.current.add(s.id);
+    setGenerating(prev => new Map(prev).set(s.id, engine));
+    try {
+      await onGenerateAudio?.(s, engine);
+    } catch (err) {
+      // ManagePage 内部已提示；这里只防止没人接的 rejection，写法与下方 handleOverwriteFromCloud 一致
+      console.error('[SentenceList] 生成语音异常:', err instanceof Error ? err.message : String(err));
+    } finally {
+      inFlightRef.current.delete(s.id);
+      setGenerating(prev => {
+        if (!prev.has(s.id)) return prev;
+        const next = new Map(prev);
+        next.delete(s.id);
+        return next;
+      });
+    }
   };
 
   const toggleEnginePopup = (id: string) => {
@@ -377,7 +381,7 @@ export const SentenceList: React.FC<SentenceListProps> = memo(({ sentences, onDe
   const rowProps: RowData = useMemo(() => ({
     sentences,
     editingId, editEn, editZh, editTags,
-    audioDeleteConfirmId, generatingAudioId, generatingEngine, enginePopupId,
+    audioDeleteConfirmId, generating, enginePopupId,
     overwritingFromCloudId,
     onEdit, onDeleteAudio, onGenerateAudio,
     onOverwriteFromCloud: onOverwriteFromCloud ? handleOverwriteFromCloud : undefined,
@@ -387,7 +391,7 @@ export const SentenceList: React.FC<SentenceListProps> = memo(({ sentences, onDe
   }), [
     sentences,
     editingId, editEn, editZh, editTags,
-    audioDeleteConfirmId, generatingAudioId, generatingEngine, enginePopupId,
+    audioDeleteConfirmId, generating, enginePopupId,
     overwritingFromCloudId,
     onEdit, onDeleteAudio, onGenerateAudio,
     handleOverwriteFromCloud,

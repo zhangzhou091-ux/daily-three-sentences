@@ -45,18 +45,30 @@ export interface CloudSentenceData {
 }
 
 // 带超时的 fetch 包装器
-async function fetchWithTimeout(
+// 约束：本包装器只接受单次请求新建的信号；传页面级的长期信号会在它上面堆积监听。
+// 导出仅供测试使用。
+export async function fetchWithTimeout(
   url: URL | RequestInfo,
   options: RequestInit,
   timeout: number = getSupabaseConfig().TIMEOUT
 ): Promise<Response> {
+  const caller = options.signal;
+
+  // 调用方已经中止：不调用 fetch，直接以 AbortError 结束
+  if (caller?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
   const controller = new AbortController();
   let isTimeout = false;
   const timeoutId = setTimeout(() => {
     isTimeout = true;
     controller.abort();
   }, timeout);
-  
+
+  // 监听不手动移除：响应头到达后响应体仍在读取，摘掉监听会让调用方中止无法中断读数据
+  caller?.addEventListener('abort', () => controller.abort(), { once: true });
+
   try {
     const response = await fetch(url, {
       ...options,
@@ -66,10 +78,8 @@ async function fetchWithTimeout(
     return response;
   } catch (error) {
     clearTimeout(timeoutId);
-    if (error instanceof Error && error.name === 'AbortError') {
-      if (isTimeout) {
-        throw new Error(`请求超时 (${timeout}ms): ${url}`);
-      }
+    if (error instanceof Error && error.name === 'AbortError' && isTimeout) {
+      throw new Error(`请求超时 (${timeout}ms): ${url}`);
     }
     throw error;
   }

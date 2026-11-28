@@ -20,6 +20,7 @@
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import { BODY_READ_TIMEOUT_MS, CLOUD_DOWNLOAD_TIMEOUT_MS, createPhasedTimeout, runWithTimeoutSignal } from './ttsTimeout';
 import { DEFAULT_VOICES, RECOMMENDED_VOICE_IDS } from './elevenLabsVoices';
 
 export interface ElevenLabsVoice {
@@ -684,6 +685,26 @@ export const elevenLabsService = {
     rate: number
   ): Promise<SpeakResult> {
     const ios = isIOS();
+    // 分段计时：声明在 try 之外，catch / finally 里读得到。响应头一段、读数据一段各自计时
+    const t = createPhasedTimeout();
+    let headerBudgetMs = BASE_SPEAK_TIMEOUT;
+    const finishOnTimeout = async (budgetMs: number = headerBudgetMs): Promise<SpeakResult> => {
+      // 整个函数体包 try / catch：它会被外层 catch 调用，内部一旦抛错，调用方拿不到结果
+      try {
+        const staleBlob = await elevenLabsCacheService.getStale(trimmedText, voiceId, modelId);
+        if (staleBlob) {
+          try {
+            await playAudioBlob(staleBlob, loop, rate);
+            return { success: true, fromCache: true };
+          } catch {
+            // 播不了就落到超时文案
+          }
+        }
+      } catch {
+        // 取陈旧缓存本身失败也落到超时文案
+      }
+      return { success: false, error: `请求超时（${budgetMs / 1000}秒），请检查网络连接` };
+    };
     try {
       const networkSnapshot = await measureNetworkQuality();
       const networkQuality = networkSnapshot.quality;
@@ -736,7 +757,9 @@ export const elevenLabsService = {
       }
 
       if (networkQuality === 'weak') {
-        const cloudBlob = await ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', modelId);
+        const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', modelId, signal)
+        );
         if (cloudBlob) {
           console.log(`🔊 [ElevenLabs] 弱网环境，优先使用云端缓存 | [语音] ${voiceId}`);
           elevenLabsCacheService.put(trimmedText, voiceId, modelId, cloudBlob).catch(() => {});
@@ -751,7 +774,9 @@ export const elevenLabsService = {
           }
         }
       } else {
-        const cloudBlob = await ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', modelId);
+        const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+          ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', modelId, signal)
+        );
         if (cloudBlob) {
           console.log(`🔊 [ElevenLabs] 云端缓存命中，下载播放 | [语音] ${voiceId}`);
           elevenLabsCacheService.put(trimmedText, voiceId, modelId, cloudBlob).then(() => {
@@ -773,8 +798,9 @@ export const elevenLabsService = {
 
       const adaptiveTimeout = getAdaptiveTimeout(networkQuality);
       const adaptiveRetries = getAdaptiveRetries(networkQuality);
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), adaptiveTimeout);
+      headerBudgetMs = adaptiveTimeout;
+      // 响应头一段：整轮重试共用这一个预算（与改动前一致）
+      t.arm(adaptiveTimeout);
 
       let response: Response | undefined;
       let lastError: unknown = null;
@@ -800,7 +826,7 @@ export const elevenLabsService = {
               Accept: '*/*',
             },
             body: JSON.stringify(requestBody),
-            signal: controller.signal,
+            signal: t.signal,
           });
           break;
         } catch (fetchErr) {
@@ -831,20 +857,11 @@ export const elevenLabsService = {
         }
       }
 
-      clearTimeout(timeoutId);
+      t.disarm();
 
       if (!response) {
         if (lastError instanceof DOMException && (lastError as DOMException).name === 'AbortError') {
-          const staleBlob = await elevenLabsCacheService.getStale(trimmedText, voiceId, modelId);
-          if (staleBlob) {
-            try {
-              await playAudioBlob(staleBlob, loop, rate);
-              return { success: true, fromCache: true };
-            } catch {
-              // continue to error
-            }
-          }
-          return { success: false, error: `请求超时（${adaptiveTimeout / 1000}秒），请检查网络连接` };
+          return finishOnTimeout();
         }
         if (lastError instanceof TypeError && (lastError as TypeError).message.includes('Failed to fetch')) {
           return { success: false, error: '网络连接失败，请检查网络或代理设置' };
@@ -854,7 +871,12 @@ export const elevenLabsService = {
       }
 
       if (!response.ok) {
+        // 错误体也是「读数据」：同样给预算。被中止时下面的 .catch(() => '') 会吞掉错误，
+        // 不补这一句用户看到的是「API 错误（状态码）」而不是超时
+        t.arm(BODY_READ_TIMEOUT_MS);
         const errorText = await response.text().catch(() => '');
+        t.disarm();
+        if (t.isTimedOut()) return finishOnTimeout(BODY_READ_TIMEOUT_MS);
         let errorMessage = `API 错误 (${response.status})`;
         try {
           const errorJson = JSON.parse(errorText);
@@ -879,7 +901,10 @@ export const elevenLabsService = {
 
       let audioBlob: Blob;
 
+      // 读数据一段：响应头到了之后，数据卡住最多等 BODY_READ_TIMEOUT_MS
+      t.arm(BODY_READ_TIMEOUT_MS);
       audioBlob = await response.blob();
+      t.disarm();
       console.log(`🔊 [ElevenLabs] response.blob() | [大小] ${audioBlob.size} | [类型] ${audioBlob.type}`);
 
       if (!audioBlob || audioBlob.size === 0) {
@@ -907,9 +932,13 @@ export const elevenLabsService = {
       await playAudioBlob(audioBlob, loop, rate);
       return { success: true, fromCache: false };
     } catch (err) {
+      // 读数据被预算砍断：归「请求超时」，不是「播放失败」
+      if (t.isTimedOut()) return finishOnTimeout(BODY_READ_TIMEOUT_MS);
       const message = err instanceof Error ? err.message : String(err);
       console.error('🔊 [ElevenLabs] 合成失败:', message);
       return { success: false, error: `播放失败: ${message}` };
+    } finally {
+      t.disarm();
     }
   },
 
@@ -922,26 +951,28 @@ export const elevenLabsService = {
       return voicesCache.voices;
     }
 
+    const t = createPhasedTimeout();
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      t.arm(8000);
 
       const response = await fetch(`${API_BASE}/v1/voices`, {
         method: 'GET',
         headers: {
           'xi-api-key': apiKey.trim(),
         },
-        signal: controller.signal,
+        signal: t.signal,
       });
 
-      clearTimeout(timeoutId);
+      t.disarm();
 
       if (!response.ok) {
         console.warn('ElevenLabs 语音列表获取失败，使用预设列表');
         return POPULAR_VOICES;
       }
 
+      t.arm(BODY_READ_TIMEOUT_MS);
       const data = await response.json();
+      t.disarm();
       const voices: ElevenLabsVoice[] = (data.voices || []).map((v: { voice_id: string; name: string; labels?: Record<string, string>; preview_url?: string }) => ({
         voice_id: v.voice_id,
         name: v.name,
@@ -956,8 +987,11 @@ export const elevenLabsService = {
 
       return POPULAR_VOICES;
     } catch {
+      // 含「读数据被预算砍断」：被中止时 response.json() 抛错，落到这里，返回预设列表
       console.warn('ElevenLabs 语音列表获取失败，使用预设列表');
       return POPULAR_VOICES;
+    } finally {
+      t.disarm();
     }
   },
 
@@ -1104,7 +1138,7 @@ export const elevenLabsService = {
     apiKey: string,
     voiceId: string,
     modelId?: string,
-    options?: { checkCloudFirst?: boolean }
+    options?: { checkCloudFirst?: boolean; onTimeout?: () => void }
   ): Promise<Blob | null> {
     if (!text || !text.trim()) return null;
     if (!apiKey || !apiKey.trim()) return null;
@@ -1139,7 +1173,9 @@ export const elevenLabsService = {
     } catch { /* ignore */ }
 
     try {
-      const cloudBlob = await ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', model);
+      const cloudBlob = await runWithTimeoutSignal(CLOUD_DOWNLOAD_TIMEOUT_MS, signal =>
+        ttsCloudCacheService.get(trimmedText, voiceId, 'elevenlabs', model, signal)
+      );
       if (cloudBlob) {
         console.log(`🔊 [ElevenLabs] fetchAudioBlob: 云端缓存命中 | [语音] ${voiceId}`);
         elevenLabsCacheService.put(trimmedText, voiceId, model, cloudBlob).catch(() => {});
@@ -1147,9 +1183,9 @@ export const elevenLabsService = {
       }
     } catch { /* ignore */ }
 
+    const t = createPhasedTimeout();
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), BASE_SPEAK_TIMEOUT);
+      t.arm(BASE_SPEAK_TIMEOUT);
 
       const response = await fetch(`${API_BASE}/v1/text-to-speech/${voiceId}`, {
         method: 'POST',
@@ -1163,10 +1199,10 @@ export const elevenLabsService = {
           model_id: model,
           output_format: DEFAULT_OUTPUT_FORMAT,
         }),
-        signal: controller.signal,
+        signal: t.signal,
       });
 
-      clearTimeout(timeoutId);
+      t.disarm();
 
       if (!response.ok) {
         console.warn(`🔊 [ElevenLabs] fetchAudioBlob: API 返回 ${response.status}`);
@@ -1174,7 +1210,9 @@ export const elevenLabsService = {
       }
 
       let blob: Blob;
+      t.arm(BODY_READ_TIMEOUT_MS);
       blob = await response.blob();
+      t.disarm();
       console.log(`🔊 [ElevenLabs] fetchAudioBlob: response.blob() | [大小] ${blob.size} | [类型] ${blob.type}`);
 
       if (!blob || blob.size === 0) {
@@ -1193,9 +1231,14 @@ export const elevenLabsService = {
 
       return blob;
     } catch (err) {
+      if (t.isTimedOut()) {
+        options?.onTimeout?.();
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`🔊 [ElevenLabs] fetchAudioBlob 失败: ${msg}`);
       return null;
+    } finally {
+      t.disarm();
     }
   },
 };
