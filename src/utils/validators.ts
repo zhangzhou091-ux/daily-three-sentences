@@ -2,10 +2,83 @@
  * 数据验证和去重工具
  */
 import { Sentence } from '../types';
+import { getSafeTags } from './format';
+import { getLocalDateString } from './date';
 
 export interface ValidationResult {
   valid: boolean;
   error?: string;
+}
+
+/** 手动入库草稿：仓库页「手动入库」表单的四个输入项 */
+export interface ManualEntryDraft {
+  english: string;
+  chinese: string;
+  /** 原始标签输入（逗号/分号分隔的字符串） */
+  tags: string;
+  /** 预约日期 (YYYY-MM-DD) */
+  scheduledDate: string;
+}
+
+export type ManualEntryField = 'english' | 'chinese' | 'tags' | 'scheduledDate';
+
+/** 手动入库校验文案（实现与测试断言必须逐字一致） */
+export const MANUAL_ENTRY_MESSAGES: Record<ManualEntryField, string> = {
+  english: '请填写英文句子',
+  chinese: '请填写中文翻译',
+  tags: '请至少填写一个标签',
+  scheduledDate: '预约日期必须晚于今天',
+};
+
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * 手动入库草稿校验（纯函数）
+ *
+ * 规则（按顺序判定）：英文非空 → 中文非空 → 标签清洗后至少 1 个 → 日期非空且格式为 YYYY-MM-DD → 日期晚于今天
+ * - 只做必填与日期判定。不复用 validateSentenceEnglish/Chinese：那两个函数带 500/200 字上限与危险字符判定，
+ *   会把「四项必填」扩大成另一件事。
+ * - 英文/中文只做 trim 非空；标签以 getSafeTags 清洗结果为准（只输逗号或空格算没填）。
+ * - 日期为空或格式不对 → 文案「请选择预约日期」；格式正确但不晚于今天 → 「预约日期必须晚于今天」。
+ * - 日期比较用 YYYY-MM-DD 字符串字典序（等价于时间先后），无时区问题。
+ *
+ * @param draft - 表单四个输入项
+ * @param opts.today - 「今天」(YYYY-MM-DD)，仅测试注入；不传则取调用时刻的本地日期
+ * @returns 字段 → 文案 的映射；出错的每个字段都会出现（无错字段不出现）。对象无键即校验通过
+ */
+export function validateManualEntryDraft(
+  draft: ManualEntryDraft,
+  opts?: { today?: string },
+): Partial<Record<ManualEntryField, string>> {
+  const today = opts?.today ?? getLocalDateString();
+  const errors: Partial<Record<ManualEntryField, string>> = {};
+
+  if (!draft.english || draft.english.trim() === '') {
+    errors.english = MANUAL_ENTRY_MESSAGES.english;
+  }
+  if (!draft.chinese || draft.chinese.trim() === '') {
+    errors.chinese = MANUAL_ENTRY_MESSAGES.chinese;
+  }
+  if (getSafeTags(draft.tags).length === 0) {
+    errors.tags = MANUAL_ENTRY_MESSAGES.tags;
+  }
+
+  const scheduledDate = draft.scheduledDate ?? '';
+  if (!ISO_DATE_PATTERN.test(scheduledDate)) {
+    errors.scheduledDate = '请选择预约日期';
+  } else if (scheduledDate <= today) {
+    errors.scheduledDate = MANUAL_ENTRY_MESSAGES.scheduledDate;
+  }
+
+  return errors;
+}
+
+/** 按固定顺序列出草稿中出错的字段（句子 → 翻译 → 标签 → 日期） */
+export function listManualEntryErrorFields(
+  errors: Partial<Record<ManualEntryField, string>>,
+): ManualEntryField[] {
+  const order: ManualEntryField[] = ['english', 'chinese', 'tags', 'scheduledDate'];
+  return order.filter(field => errors[field] !== undefined);
 }
 
 export const MAX_SENTENCE_LENGTH = 500;

@@ -7,7 +7,8 @@ import { elevenLabsService, getModelIdForEngine } from '../services/elevenLabsSe
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
 import { generateUUID } from '../utils/uuid';
 import { getSafeTags } from '../utils/format';
-import { getLocalDateString } from '../utils/date';
+import { getRelativeDateString, getTomorrowDateString } from '../utils/date';
+import { listManualEntryErrorFields, validateManualEntryDraft } from '../utils/validators';
 import { StatisticsSection } from '../components/manage/StatisticsSection';
 import { SentenceList } from '../components/manage/SentenceList';
 import { Calendar } from '../components/calendar/Calendar';
@@ -111,11 +112,7 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
   const [newEn, setNewEn] = useState('');
   const [newZh, setNewZh] = useState('');
   const [newTags, setNewTags] = useState('');
-  const [scheduledDate, setScheduledDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return getLocalDateString(tomorrow);
-  });
+  const [scheduledDate, setScheduledDate] = useState<string>(() => getTomorrowDateString());
   const [searchQuery, setSearchQuery] = useState('');
   
   const [duplicateWarning, setDuplicateWarning] = useState<{ show: boolean; existing?: Sentence }>({ show: false });
@@ -152,6 +149,7 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
   const isMountedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const englishInputRef = useRef<HTMLTextAreaElement>(null);
+  const scheduledDateInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -186,7 +184,24 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
     const english = newEn.trim();
     const chinese = newZh.trim();
 
-    if (!english || !chinese || isAddingSentenceRef.current) return;
+    // 防连点闸：必须独立成行、排在最前，不能被校验块吞并（:191 置位 / finally 复位的生命周期依赖它）
+    if (isAddingSentenceRef.current) return;
+
+    // 兜底校验：按钮置灰后正常走不到这里；只有跨零点瞬间（渲染时日期仍有效、点击时已是今天）才触发。
+    // 必须在 isAddingSentenceRef 置位之前返回，否则 finally 不执行，按钮会永久卡在「正在保存」。
+    // 不传 opts.today：取点击那一刻的本地日期。
+    const draftErrors = validateManualEntryDraft({ english, chinese, tags: newTags, scheduledDate });
+    const errorFields = listManualEntryErrorFields(draftErrors);
+    const firstErrorMessage = errorFields.length > 0 ? draftErrors[errorFields[0]] : undefined;
+    if (firstErrorMessage) {
+      showToast(firstErrorMessage, 'error');
+      // 不变式：点击时只有日期可能「新」失效——其余三项的变更都会触发重渲染、按钮随即置灰。
+      // 所以只在日期出错时聚焦；将来加规则时不要对其他字段无条件聚焦。
+      if (draftErrors.scheduledDate) {
+        scheduledDateInputRef.current?.focus();
+      }
+      return;
+    }
 
     isAddingSentenceRef.current = true;
     setIsAddingSentence(true);
@@ -224,11 +239,7 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       setNewEn('');
       setNewZh('');
       setNewTags('');
-      setScheduledDate(() => {
-        const tomorrow = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        return getLocalDateString(tomorrow);
-      });
+      setScheduledDate(getTomorrowDateString());
       setDuplicateWarning({ show: false });
       showToast('✅ 保存成功', 'success');
       
@@ -999,6 +1010,25 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [sentences, sentenceTagsMap]);
 
+  // 手动入库校验：每次渲染现算（「今天」随时间变，不做缓存），决定保存按钮是否置灰与提示行内容
+  const manualEntryErrors = validateManualEntryDraft({
+    english: newEn,
+    chinese: newZh,
+    tags: newTags,
+    scheduledDate,
+  });
+  const manualEntryErrorFields = listManualEntryErrorFields(manualEntryErrors);
+  const manualEntryIncomplete = manualEntryErrorFields.length > 0;
+  const manualEntryThreeTextsEmpty = newEn.trim() === '' && newZh.trim() === '' && newTags.trim() === '';
+  const manualEntryDateValid = manualEntryErrors.scheduledDate === undefined;
+  // 提示行抑制条件：三项文本全空「且」日期合法 → 不渲染（刚进页面 / 保存成功后清空）。
+  // 日期不合法时即使文本全空也要显示，否则会出现「灰按钮却没有任何解释」。
+  const showManualEntryHint = manualEntryIncomplete && !(manualEntryThreeTextsEmpty && manualEntryDateValid);
+  const manualEntryHintText = manualEntryErrorFields
+    .map(field => manualEntryErrors[field] ?? '')
+    .filter(message => message !== '')
+    .join('；');
+
   return (
     <div className="space-y-10 animate-in fade-in slide-in-from-bottom-2 duration-700">
       
@@ -1142,37 +1172,58 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       <div className="apple-card p-10 space-y-6">
         <h2 className="text-xl font-black text-gray-900 tracking-tight">手动入库</h2>
         <div className="space-y-4">
-          <textarea 
-            ref={englishInputRef}
-            value={newEn} 
-            onChange={(e) => { setNewEn(e.target.value); setDuplicateWarning({ show: false }); }} 
-            placeholder="录入精彩英文句子..." 
-            className="w-full p-6 bg-gray-50 rounded-[1.8rem] border-none focus:ring-2 focus:ring-gray-200 outline-none text-lg font-bold" 
-            rows={2} 
-          />
-          <textarea 
-            value={newZh} 
-            onChange={(e) => setNewZh(e.target.value)} 
-            placeholder="中文翻译..." 
-            className="w-full p-6 bg-gray-50 rounded-[1.8rem] border-none focus:ring-2 focus:ring-gray-200 outline-none text-lg font-bold" 
-            rows={2} 
-          />
-          <input value={newTags} onChange={(e) => setNewTags(e.target.value)} placeholder="标签 (用逗号分隔)" className="px-6 py-4 bg-gray-50 rounded-2xl border-none focus:ring-2 focus:ring-gray-200 outline-none text-sm font-medium" />
+          <div className="space-y-1.5">
+            <label htmlFor="manual-entry-english" className="block text-xs font-bold text-gray-400">
+              英文句子<span className="text-red-500 ml-0.5" aria-hidden="true">*</span>
+            </label>
+            <textarea
+              id="manual-entry-english"
+              ref={englishInputRef}
+              value={newEn}
+              onChange={(e) => { setNewEn(e.target.value); setDuplicateWarning({ show: false }); }}
+              placeholder="录入精彩英文句子..."
+              aria-required="true"
+              className="w-full p-6 bg-gray-50 rounded-[1.8rem] border-none focus:ring-2 focus:ring-gray-200 outline-none text-lg font-bold"
+              rows={2}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="manual-entry-chinese" className="block text-xs font-bold text-gray-400">
+              中文翻译<span className="text-red-500 ml-0.5" aria-hidden="true">*</span>
+            </label>
+            <textarea
+              id="manual-entry-chinese"
+              value={newZh}
+              onChange={(e) => setNewZh(e.target.value)}
+              placeholder="中文翻译..."
+              aria-required="true"
+              className="w-full p-6 bg-gray-50 rounded-[1.8rem] border-none focus:ring-2 focus:ring-gray-200 outline-none text-lg font-bold"
+              rows={2}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="manual-entry-tags" className="block text-xs font-bold text-gray-400">
+              标签<span className="text-red-500 ml-0.5" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="manual-entry-tags"
+              value={newTags}
+              onChange={(e) => setNewTags(e.target.value)}
+              placeholder="标签 (用逗号分隔)"
+              aria-required="true"
+              className="px-6 py-4 bg-gray-50 rounded-2xl border-none focus:ring-2 focus:ring-gray-200 outline-none text-sm font-medium"
+            />
+          </div>
           
           <div className="flex items-center gap-3">
-            <label className="text-sm font-bold text-gray-500 shrink-0">预约日期</label>
+            <label htmlFor="manual-entry-scheduled-date" className="text-sm font-bold text-gray-500 shrink-0">
+              预约日期<span className="text-red-500 ml-0.5" aria-hidden="true">*</span>
+            </label>
             <div className="flex items-center gap-2">
               {(() => {
-                const today = getLocalDateString();
-                const tomorrow = new Date();
-                tomorrow.setDate(tomorrow.getDate() + 1);
-                const tomorrowStr = getLocalDateString(tomorrow);
-                const dayAfterTomorrow = new Date();
-                dayAfterTomorrow.setDate(dayAfterTomorrow.getDate() + 2);
-                const dayAfterTomorrowStr = getLocalDateString(dayAfterTomorrow);
                 const options = [
-                  { value: tomorrowStr, label: '次日' },
-                  { value: dayAfterTomorrowStr, label: '后天' },
+                  { value: getTomorrowDateString(), label: '次日' },
+                  { value: getRelativeDateString(2), label: '后天' },
                 ];
                 return options.map(opt => (
                   <button
@@ -1189,10 +1240,13 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
                 ));
               })()}
               <input
+                id="manual-entry-scheduled-date"
+                ref={scheduledDateInputRef}
                 type="date"
                 value={scheduledDate}
                 onChange={(e) => setScheduledDate(e.target.value)}
-                min={getLocalDateString()}
+                min={getTomorrowDateString()}
+                aria-required="true"
                 className="px-3 py-2 bg-gray-50 rounded-xl border-none text-sm font-medium text-gray-600 focus:ring-2 focus:ring-gray-200 outline-none"
               />
             </div>
@@ -1218,11 +1272,21 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
             </div>
           )}
           
+          {showManualEntryHint && (
+            <p
+              role="status"
+              aria-live="polite"
+              className="text-sm font-bold text-red-500"
+            >
+              {manualEntryHintText}
+            </p>
+          )}
+          
           <button 
             onClick={addSentence} 
-            disabled={isAddingSentence}
+            disabled={isAddingSentence || manualEntryIncomplete}
             className={`w-full py-5 rounded-[2rem] font-black text-lg shadow-xl transition-all ${
-              isAddingSentence 
+              isAddingSentence || manualEntryIncomplete
                 ? 'bg-gray-400 cursor-not-allowed' 
                 : 'bg-black text-white active:scale-95 shadow-black/10'
             }`}
@@ -1294,7 +1358,9 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       )}
 
       {toast.show && (
-        <div className={`fixed bottom-20 left-4 right-4 z-[100] px-4 py-2 rounded-xl text-sm font-medium shadow-lg animate-fade-in flex items-center justify-center ${
+        <div
+          role="alert"
+          className={`fixed bottom-20 left-4 right-4 z-[100] px-4 py-2 rounded-xl text-sm font-medium shadow-lg animate-fade-in flex items-center justify-center ${
           toast.type === 'success' ? 'bg-green-500 text-white' : 'bg-red-500 text-white'
         }`}>
           <span>{toast.message}</span>

@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import ManagePage from './ManagePage';
 import { Sentence } from '../types';
 
@@ -105,7 +105,7 @@ describe('ManagePage duplicate guard', () => {
   it('检测到重复英文时仅提示冲突，不覆盖旧数据', async () => {
     mockCheckDuplicate.mockResolvedValue(existingSentence);
 
-    render(<ManagePage sentences={[existingSentence]} onUpdate={vi.fn()} />);
+    const renderResult = render(<ManagePage sentences={[existingSentence]} onUpdate={vi.fn()} />);
 
     fireEvent.change(screen.getByPlaceholderText('录入精彩英文句子...'), {
       target: { value: 'Hello World' }
@@ -113,6 +113,14 @@ describe('ManagePage duplicate guard', () => {
     fireEvent.change(screen.getByPlaceholderText('中文翻译...'), {
       target: { value: '新的翻译' }
     });
+    // 四项必填生效后，按钮只有填齐才能点：补填标签，并把日期设为远期有效值（不依赖「明天」，无午夜偶发）
+    fireEvent.change(screen.getByPlaceholderText('标签 (用逗号分隔)'), {
+      target: { value: '标签A' }
+    });
+    const { container } = renderResult;
+    const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]');
+    if (!dateInput) throw new Error('未找到日期输入框');
+    fireEvent.change(dateInput, { target: { value: '2099-01-01' } });
     fireEvent.click(screen.getByText('保存单条到数据库'));
 
     expect(await screen.findByText('该英文句子已存在')).toBeInTheDocument();
@@ -174,5 +182,209 @@ describe('ManagePage 生成语音时的模型选择', () => {
     await waitFor(() => expect(mockFetchAudioBlob).toHaveBeenCalled());
     const call = mockFetchAudioBlob.mock.calls[0];
     expect(call[3]).toBe('eleven_multilingual_v2');
+  });
+});
+
+describe('ManagePage 手动入库必填与日期限制', () => {
+  /** 用本地时间构造，不用带 Z 的 ISO 串：本地日期在任何时区都稳定 */
+  const FIXED_NOW = new Date(2026, 5, 1, 10, 0, 0);
+  const FIXED_TODAY = '2026-06-01';
+  const FIXED_TOMORROW = '2026-06-02';
+  /** 远期有效日期：任何时刻点击，兜底校验都必然通过 */
+  const FAR_FUTURE_DATE = '2099-01-01';
+
+  const setupMocks = () => {
+    mockCheckDuplicate.mockReset();
+    mockAddSentence.mockReset();
+    mockGetSettings.mockReset();
+    mockGetSettings.mockReturnValue({
+      ttsEngine: 'elevenlabs',
+      elevenLabsApiKey: 'sk_test',
+      elevenLabsVoiceId: 'voice-el',
+    });
+  };
+
+  const getSaveButton = () => screen.getByRole('button', { name: '保存单条到数据库' });
+  const getHint = () => screen.getByRole('status');
+  const queryHint = () => screen.queryByRole('status');
+
+  /** 日期输入框无 placeholder，按 type 定位（全文件唯一） */
+  const getDateInput = (container: HTMLElement): HTMLInputElement => {
+    const el = container.querySelector<HTMLInputElement>('input[type="date"]');
+    if (!el) throw new Error('未找到日期输入框');
+    return el;
+  };
+
+  const fillEnglish = (value = 'Hello world') =>
+    fireEvent.change(screen.getByPlaceholderText('录入精彩英文句子...'), { target: { value } });
+  const fillChinese = (value = '你好，世界') =>
+    fireEvent.change(screen.getByPlaceholderText('中文翻译...'), { target: { value } });
+  const fillTags = (value = '标签A') =>
+    fireEvent.change(screen.getByPlaceholderText('标签 (用逗号分隔)'), { target: { value } });
+  const fillCompleteDraft = () => {
+    fillEnglish();
+    fillChinese();
+    fillTags();
+  };
+
+  afterEach(() => {
+    // 无条件复位：同时清掉「只固定系统时间」与假计时器两种状态
+    vi.useRealTimers();
+  });
+
+  describe('固定日期（只固定系统时间，不启用假计时器）', () => {
+    beforeEach(() => {
+      setupMocks();
+      vi.setSystemTime(FIXED_NOW);
+    });
+
+    it('缺英文句子时按钮置灰并提示，不查重不入库', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillChinese();
+      fillTags();
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('请填写英文句子');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+      expect(mockCheckDuplicate).not.toHaveBeenCalled();
+      expect(getDateInput(container).value).toBe(FIXED_TOMORROW);
+    });
+
+    it('缺中文翻译时按钮置灰并提示', () => {
+      render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillEnglish();
+      fillTags();
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('请填写中文翻译');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+    });
+
+    it('缺标签时按钮置灰并提示', () => {
+      render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillEnglish();
+      fillChinese();
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('请至少填写一个标签');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+      expect(mockCheckDuplicate).not.toHaveBeenCalled();
+    });
+
+    it('标签只输逗号算没填，按钮置灰并提示', () => {
+      render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillEnglish();
+      fillChinese();
+      fillTags(',,,');
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('请至少填写一个标签');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+    });
+
+    it('预约日期为今天时按钮置灰并提示', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillCompleteDraft();
+      expect(getSaveButton()).toBeEnabled();
+      fireEvent.change(getDateInput(container), { target: { value: FIXED_TODAY } });
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('预约日期必须晚于今天');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+      expect(mockCheckDuplicate).not.toHaveBeenCalled();
+    });
+
+    it('预约日期为昨天时按钮置灰并提示', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fillCompleteDraft();
+      fireEvent.change(getDateInput(container), { target: { value: '2026-05-31' } });
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('预约日期必须晚于今天');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+    });
+
+    it('预约日期被清空时（三项文本也为空）仍显示提示，不出现「灰按钮无解释」', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      fireEvent.change(getDateInput(container), { target: { value: '' } });
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('请填写英文句子；请填写中文翻译；请至少填写一个标签；请选择预约日期');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+    });
+
+    it('四项齐全且日期晚于今天时可保存，标签与日期原样入库', async () => {
+      const onUpdate = vi.fn(async () => undefined);
+      const { container } = render(<ManagePage sentences={[]} onUpdate={onUpdate} />);
+      fillCompleteDraft();
+      fireEvent.change(getDateInput(container), { target: { value: FAR_FUTURE_DATE } });
+
+      expect(queryHint()).toBeNull();
+      expect(getSaveButton()).toBeEnabled();
+      fireEvent.click(getSaveButton());
+
+      await waitFor(() => expect(mockAddSentence).toHaveBeenCalledTimes(1));
+      expect(mockCheckDuplicate).toHaveBeenCalledWith('Hello world');
+      expect(mockAddSentence).toHaveBeenCalledWith(expect.objectContaining({
+        english: 'Hello world',
+        chinese: '你好，世界',
+        tags: ['标签A'],
+        scheduledDate: FAR_FUTURE_DATE,
+        isManual: true,
+        intervalIndex: 0,
+      }));
+      await waitFor(() => expect(onUpdate).toHaveBeenCalled());
+    });
+
+    it('默认日期与下限都等于明天', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      const dateInput = getDateInput(container);
+
+      expect(dateInput.value).toBe(FIXED_TOMORROW);
+      expect(dateInput.getAttribute('min')).toBe(FIXED_TOMORROW);
+    });
+
+    it('刚进页面（三项文本全空且日期合法）按钮置灰但不显示提示', () => {
+      render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+
+      expect(getSaveButton()).toBeDisabled();
+      expect(queryHint()).toBeNull();
+    });
+  });
+
+  describe('跨零点兜底（启用假计时器）', () => {
+    beforeEach(() => {
+      setupMocks();
+      // 顺序硬约束：先启用假计时器再设时间；反过来会因「日期已被单独固定」抛错
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 10, 29, 23, 59, 59));
+    });
+
+    afterEach(async () => {
+      // 先跑完剩余计时器（冲掉 toast 的 2500ms 定时器），再复位；包在 act 里避免状态更新告警
+      await act(async () => {
+        vi.runOnlyPendingTimers();
+      });
+      vi.useRealTimers();
+    });
+
+    it('点击那一刻已跨零点：兜底拦截、按钮置灰，不入库不查重', () => {
+      const { container } = render(<ManagePage sentences={[]} onUpdate={vi.fn()} />);
+      // 渲染时（23:59:59）默认日期 = 2026-11-30，校验通过，按钮可点
+      expect(getDateInput(container).value).toBe('2026-11-30');
+      fillCompleteDraft();
+      expect(getSaveButton()).toBeEnabled();
+
+      vi.setSystemTime(new Date(2026, 10, 30, 0, 0, 1));
+      // 直接点击，不再改任何输入框（改动会触发重渲染，按钮提前置灰，走不到兜底路径）
+      fireEvent.click(getSaveButton());
+
+      // 兜底 toast 在 click handler 内同步 setState，fireEvent 之后同步断言，不用 waitFor
+      expect(within(screen.getByRole('alert')).getByText('预约日期必须晚于今天')).toBeInTheDocument();
+      expect(getSaveButton()).toBeDisabled();
+      expect(getHint().textContent).toBe('预约日期必须晚于今天');
+      expect(mockAddSentence).not.toHaveBeenCalled();
+      expect(mockCheckDuplicate).not.toHaveBeenCalled();
+    });
   });
 });

@@ -58,6 +58,28 @@ export function isTomorrow(date: Date): boolean {
   return isSameDay(date, tomorrow);
 }
 
+/**
+ * 基准日期加 N 天后的本地日期字符串 (YYYY-MM-DD)
+ *
+ * 使用日历加减（setDate），不能用毫秒加减：夏令时切换日毫秒加减会偏一小时，
+ * 算出的本地日期可能差一天。内部复制一份 base 再改，不修改调用方传入的 Date 对象。
+ * @param days - 要加的天数，可为负
+ * @param base - 基准日期，默认为当前时间
+ */
+export function getRelativeDateString(days: number, base: Date = new Date()): string {
+  const d = new Date(base.getTime());
+  d.setDate(d.getDate() + days);
+  return getLocalDateString(d);
+}
+
+/**
+ * 明天的本地日期字符串 (YYYY-MM-DD)
+ * @param base - 基准日期，默认为当前时间
+ */
+export function getTomorrowDateString(base?: Date): string {
+  return getRelativeDateString(1, base);
+}
+
 export function formatDate(date: Date, format: 'full' | 'short' | 'iso' = 'short'): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
