@@ -11,32 +11,39 @@ const getPublicUrl = vi.fn();
 const sentencesSingle = vi.fn();
 const localFindByEnglish = vi.fn();
 
-vi.mock('./supabaseService', () => ({
-  supabaseService: {
+// vi.mock 工厂会被提升到模块顶部：可变状态必须放进 vi.hoisted，否则报「初始化前访问」
+const { supabaseState } = vi.hoisted(() => ({
+  supabaseState: {
     isReady: true,
-    userName: 'tester',
-    client: {
-      storage: {
-        from: () => ({
-          download: (...args: unknown[]) => storageDownload(...args),
-          getPublicUrl: (path: string) => getPublicUrl(path),
-        }),
-      },
-      from: () => ({
-        select: () => ({
-          ilike: () => ({
-            limit: () => ({
-              // abortSignal：登记查询现在带 10 秒预算，链上多这一环
-              abortSignal: () => ({
-                eq: () => ({ single: () => sentencesSingle() }),
-              }),
-            }),
+    userName: 'tester' as string,
+    client: null as unknown,
+  },
+}));
+
+vi.mock('./supabaseService', () => ({
+  supabaseService: supabaseState,
+}));
+
+const makeSupabaseClient = () => ({
+  storage: {
+    from: () => ({
+      download: (...args: unknown[]) => storageDownload(...args),
+      getPublicUrl: (path: string) => getPublicUrl(path),
+    }),
+  },
+  from: () => ({
+    select: () => ({
+      ilike: () => ({
+        limit: () => ({
+          // abortSignal：登记查询现在带 10 秒预算，链上多这一环
+          abortSignal: () => ({
+            eq: () => ({ single: () => sentencesSingle() }),
           }),
         }),
       }),
-    },
-  },
-}));
+    }),
+  }),
+});
 
 vi.mock('./dbService', () => ({
   dbService: {
@@ -46,6 +53,9 @@ vi.mock('./dbService', () => ({
 }));
 
 import { ttsCloudCacheService } from './ttsCloudCacheService';
+import { supabaseService } from './supabaseService';
+import { generateHashAudioPath } from './cloudAudioPaths';
+import { forgetHashNotFound, type HashCandidateOpts } from './ttsHashCandidates';
 
 const PUBLIC_URL = 'https://demo.supabase.co/storage/v1/object/public/tts-audio-cache/a.wav';
 
@@ -78,6 +88,9 @@ describe('ttsCloudCacheService › verifyFileExistsDetailed（三态）', () => 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
+    supabaseState.isReady = true;
+    supabaseState.userName = 'tester';
+    supabaseState.client = makeSupabaseClient();
     getPublicUrl.mockReturnValue({ data: { publicUrl: PUBLIC_URL } });
   });
 
@@ -189,6 +202,9 @@ describe('ttsCloudCacheService › checkCloudAudioExists（error 标记）', () 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
+    supabaseState.isReady = true;
+    supabaseState.userName = 'tester';
+    supabaseState.client = makeSupabaseClient();
     getPublicUrl.mockReturnValue({ data: { publicUrl: PUBLIC_URL } });
     localFindByEnglish.mockResolvedValue(null);
     sentencesSingle.mockResolvedValue({ data: null, error: null });
@@ -245,6 +261,87 @@ describe('ttsCloudCacheService › checkCloudAudioExists（error 标记）', () 
     const fetchMock = stubFetch([{ ok: false, status: 404 }]);
     expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { skipFileVerify: true })).toEqual({ exists: true, engine: 'elevenlabs', path: 'elevenlabs/v2/a.wav' });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('ttsCloudCacheService › checkCloudAudioExists 哈希兜底探测（登记路径为空）', () => {
+  const TEXT = 'Hello hash probe world';
+  const HASH_PROBE: HashCandidateOpts = {
+    engine: 'elevenlabs',
+    modelId: 'eleven_multilingual_v2',
+    modelIds: ['eleven_v3', 'eleven_multilingual_v2', 'eleven_v4'],
+    elevenLabsVoiceId: 'voice-el',
+    minimaxVoiceId: 'voice-mm',
+  };
+  const hashElPath = generateHashAudioPath(TEXT, 'voice-el', 'elevenlabs', 'eleven_multilingual_v2');
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    supabaseState.isReady = true;
+    supabaseState.userName = 'tester';
+    supabaseState.client = makeSupabaseClient();
+    getPublicUrl.mockReturnValue({ data: { publicUrl: PUBLIC_URL } });
+    localFindByEnglish.mockResolvedValue(null);
+    sentencesSingle.mockResolvedValue({ data: null, error: null });
+    // 记忆按文本缓存 30 秒，用例之间必须清掉，否则互相串味
+    forgetHashNotFound(TEXT);
+  });
+
+  it('哈希路径命中 → exists:true（文件已上传、登记丢失）', async () => {
+    stubFetch([{ ok: true, status: 200 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE }))
+      .toEqual({ exists: true, engine: 'elevenlabs', path: hashElPath });
+  });
+
+  it('全部 notFound → exists:false 且无 error', async () => {
+    stubFetch([{ ok: false, status: 404 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE }))
+      .toEqual({ exists: false });
+  });
+
+  it('探测 unknown → error:true（无法确认，管理页须阻止）', async () => {
+    stubFetch([new TypeError('Failed to fetch')]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE }))
+      .toEqual({ exists: false, error: true });
+  });
+
+  it('不传 hashProbe → 行为与改动前完全一致（不发探测请求）', async () => {
+    const fetchMock = stubFetch([{ ok: true, status: 200 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT)).toEqual({ exists: false });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('弱网（skipFileVerify）跳过哈希探测，但维持 fail-closed 拦截', async () => {
+    const fetchMock = stubFetch([{ ok: true, status: 200 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { skipFileVerify: true, hashProbe: HASH_PROBE }))
+      .toEqual({ exists: false, error: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('client 为 null（纯本地）→ exists:false 且无 error', async () => {
+    supabaseState.client = null;
+    stubFetch([{ ok: true, status: 200 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE }))
+      .toEqual({ exists: false });
+  });
+
+  it('client 存在但 userName 缺失 → error:true（不得做无过滤查询）', async () => {
+    supabaseState.userName = '';
+    stubFetch([{ ok: true, status: 200 }]);
+    expect(await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE }))
+      .toEqual({ exists: false, error: true });
+  });
+
+  it('「已确认不存在」记忆命中 → 不重复探测', async () => {
+    const fetchMock = stubFetch([{ ok: false, status: 404 }]);
+    await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE });
+    const firstCalls = fetchMock.mock.calls.length;
+    expect(firstCalls).toBeGreaterThan(0);
+
+    await ttsCloudCacheService.checkCloudAudioExists(TEXT, { hashProbe: HASH_PROBE });
+
+    expect(fetchMock).toHaveBeenCalledTimes(firstCalls);
   });
 });
 
@@ -305,6 +402,9 @@ describe('ttsCloudCacheService › 弱网：get() 的中止信号 + 存在性探
   beforeEach(() => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
+    supabaseState.isReady = true;
+    supabaseState.userName = 'tester';
+    supabaseState.client = makeSupabaseClient();
     getPublicUrl.mockReturnValue({ data: { publicUrl: PUBLIC_URL } });
     localFindByEnglish.mockResolvedValue(null);
   });

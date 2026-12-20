@@ -7,6 +7,7 @@ const IOS_PLAYBACK_DELAY = 200;
 
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import type { HashCandidateOpts } from './ttsHashCandidates';
 import { BODY_READ_TIMEOUT_MS, CLOUD_DOWNLOAD_TIMEOUT_MS, createPhasedTimeout, runWithTimeoutSignal } from './ttsTimeout';
 import { isIOSAudio } from './audioUnlockService';
 
@@ -29,6 +30,8 @@ interface CacheRecord {
   audioData: ArrayBuffer;
   audioType: string;
   textPreview: string;
+  /** 文本指纹（全文小写哈希）：模糊层优先按它匹配；存量记录没有该字段时回退 textPreview */
+  textHash?: string;
   voice: string;
   createdAt: number;
   size: number;
@@ -83,7 +86,7 @@ const arrayBufferToBlob = (buffer: ArrayBuffer, type: string): Blob => {
 };
 
 const generateCacheKey = (text: string, voice: string): string => {
-  const raw = `${text.trim()}|minimax|${voice}`;
+  const raw = `${text.trim().toLowerCase()}|minimax|${voice}`;
   let hash = 5381;
   for (let i = 0; i < raw.length; i++) {
     hash = ((hash << 5) + hash) + raw.charCodeAt(i);
@@ -91,6 +94,28 @@ const generateCacheKey = (text: string, voice: string): string => {
   }
   return `mm_${Math.abs(hash).toString(36)}_${raw.length}`;
 };
+
+/**
+ * 文本指纹：与缓存键同族的 djb2，但加了独立前缀盐，避免与 generateCacheKey 的结果混淆。
+ * 只对文本（trim + 小写）计算，与音色无关——模糊层用它判断「是不是同一句话」。
+ */
+const generateTextHash = (text: string): string => {
+  const raw = `mm_tx|${text.trim().toLowerCase()}`;
+  let hash = 5381;
+  for (let i = 0; i < raw.length; i++) {
+    hash = ((hash << 5) + hash) + raw.charCodeAt(i);
+    hash = hash & hash;
+  }
+  return `th_${Math.abs(hash).toString(36)}_${raw.length}`;
+};
+
+/**
+ * 模糊层匹配条件（双条件）：
+ * - 新记录：指纹相等即命中（大小写、80 字截断都不再影响判定）；
+ * - 存量记录（没有 textHash）：回退按 textPreview 等值比较，行为与改动前一致。
+ */
+const matchesText = (r: { textHash?: string; textPreview: string }, textHash: string, textPreview: string): boolean =>
+  r.textHash === textHash || (r.textHash === undefined && r.textPreview === textPreview);
 
 let dbInstance: IDBDatabase | null = null;
 let dbInitPromise: Promise<IDBDatabase> | null = null;
@@ -175,6 +200,7 @@ const findByText = async (text: string): Promise<Blob | null> => {
   try {
     const db = await getCacheDB();
     const textPreview = text.trim().slice(0, 80);
+    const textHash = generateTextHash(text);
 
     return new Promise((resolve) => {
       const tx = db.transaction([CACHE_STORE_NAME], 'readwrite');
@@ -184,7 +210,7 @@ const findByText = async (text: string): Promise<Blob | null> => {
       getAllReq.onsuccess = () => {
         const records = getAllReq.result as CacheRecord[];
         const matching = records
-          .filter(r => r.textPreview === textPreview && r.audioData && r.audioData instanceof ArrayBuffer && r.audioData.byteLength > 0)
+          .filter(r => matchesText(r, textHash, textPreview) && r.audioData && r.audioData instanceof ArrayBuffer && r.audioData.byteLength > 0)
           .sort((a, b) => (b.lastHitAt || b.createdAt) - (a.lastHitAt || a.createdAt));
 
         if (matching.length === 0) {
@@ -252,6 +278,7 @@ const setCachedAudio = async (text: string, voice: string, audioBlob: Blob): Pro
       audioData,
       audioType: audioBlob.type || 'audio/mpeg',
       textPreview: text.trim().slice(0, 80),
+      textHash: generateTextHash(text),
       voice,
       createdAt: Date.now(),
       size: audioData.byteLength,
@@ -982,6 +1009,7 @@ export const minimaxTtsService = {
     try {
       const db = await getCacheDB();
       const textPreview = text.trim().slice(0, 80);
+      const textHash = generateTextHash(text);
 
       return new Promise((resolve) => {
         const tx = db.transaction([CACHE_STORE_NAME], 'readwrite');
@@ -989,8 +1017,8 @@ export const minimaxTtsService = {
         const getAllReq = store.getAll();
 
         getAllReq.onsuccess = () => {
-          const records = getAllReq.result as Array<{ key: string; textPreview: string }>;
-          const toDelete = records.filter(r => r.textPreview === textPreview);
+          const records = getAllReq.result as Array<{ key: string; textPreview: string; textHash?: string }>;
+          const toDelete = records.filter(r => matchesText(r, textHash, textPreview));
 
           for (const r of toDelete) {
             store.delete(r.key);
@@ -1021,7 +1049,7 @@ export const minimaxTtsService = {
     apiKey: string,
     voiceId: string,
     _modelId?: string,
-    options?: { checkCloudFirst?: boolean; onTimeout?: () => void }
+    options?: { checkCloudFirst?: boolean; onTimeout?: () => void; hashProbe?: HashCandidateOpts }
   ): Promise<Blob | null> {
     if (!text || !text.trim()) return null;
     if (!apiKey || !apiKey.trim()) return null;
@@ -1033,7 +1061,11 @@ export const minimaxTtsService = {
     // 播放路径(geminiService)不传该参数,行为完全不变,避免误伤
     if (options?.checkCloudFirst) {
       try {
-        const guard = await ttsCloudCacheService.checkCloudAudioExists(trimmedText);
+        // hashProbe 缺省时行为与改动前完全一致（向后兼容）
+        const guard = await ttsCloudCacheService.checkCloudAudioExists(
+          trimmedText,
+          options.hashProbe ? { hashProbe: options.hashProbe } : undefined
+        );
         // v3.1 第 5 项：无法确认(error) 与「已存在」同样拒绝生成——L2 通过后网络可能已变化
         if (guard.exists || guard.error) {
           if (guard.error) {
@@ -1043,7 +1075,11 @@ export const minimaxTtsService = {
           }
           return null;
         }
-      } catch { /* fail-open,守卫失败不阻塞生成 */ }
+      } catch (err) {
+        // 守卫抛异常 = 无从确认云端状态：不再 fail-open（放行会给已有录音的句子再生成一遍并扣额度）
+        console.warn(`🔊 [MiniMax] 服务层守卫异常,拒绝生成 | [文本] ${trimmedText.slice(0, 30)}`, err instanceof Error ? err.message : String(err));
+        return null;
+      }
     }
 
     try {

@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Sentence, UserStats, UserSettings, DictationRecord, QueueTask } from '../types';
 import { generateUUID, isValidUUID } from '../utils/uuid';
+import { escapeLikePattern } from '../utils/sqlLike';
 import { getSupabaseConfig } from '../constants';
 import { deviceService } from './deviceService';
 
@@ -1534,7 +1535,7 @@ class SupabaseService {
             .from('sentences')
             .select('*')
             .eq('username', this._userName)
-            .ilike('english', english.trim())
+            .ilike('english', escapeLikePattern(english.trim()))
             .maybeSingle();
 
           if (!errByEn && byEn) {

@@ -3,6 +3,8 @@ import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { minimaxTtsService } from './minimaxTtsService';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { storageService } from './storage';
+import { buildFullHashProbeOpts } from './ttsHashProbeOpts';
+import { forgetHashNotFound } from './ttsHashCandidates';
 
 export interface DeleteSentenceAudioResult {
   success: boolean;
@@ -37,12 +39,31 @@ export const sentenceAudioService = {
     }
 
     try {
-      const cloudResult = await ttsCloudCacheService.deleteBySentence(sentence);
+      // 删除范围必须与检查范围同宽：传入与检查链同一组候选（全部已知音色 + 旧版格式），
+      // 否则换音色后的旧录音删不掉，这句话会被检查链永久拦住
+      let hashOpts;
+      try {
+        hashOpts = await buildFullHashProbeOpts(storageService.getSettings());
+      } catch (e) {
+        // 候选构造失败：仍按登记路径删除
+        console.warn('🔊 [SentenceAudio] 候选参数构造失败，仅删除登记路径:', e);
+      }
+      const cloudResult = await ttsCloudCacheService.deleteBySentence(sentence, hashOpts);
       result.cloudEl = cloudResult.el;
       result.cloudMm = cloudResult.mm;
     } catch (e) {
       console.warn('🔊 [SentenceAudio] 云端缓存删除异常:', e);
     }
+
+    // 清掉云端登记：不清的话，同步时登记会被原样写回，「清除」等于没清
+    for (const engine of ['elevenlabs', 'minimax'] as const) {
+      try {
+        await ttsCloudCacheService.clearSentenceAudioMetadata(sentence.english, engine);
+      } catch (e) {
+        console.warn(`🔊 [SentenceAudio] 云端登记清除异常 [${engine}]:`, e);
+      }
+    }
+    forgetHashNotFound(sentence.english);
 
     try {
       const updated = await storageService.clearSentenceAudio(sentence.id);

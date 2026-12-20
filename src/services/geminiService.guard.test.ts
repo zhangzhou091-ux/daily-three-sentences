@@ -13,6 +13,8 @@ const downloadPublic = vi.fn();
 const verifyDetailed = vi.fn();
 const clearMetadata = vi.fn();
 const downloadByPath = vi.fn();
+const updateAudioPath = vi.fn();
+const resolveUnregistered = vi.fn();
 const elSpeak = vi.fn();
 const elFetch = vi.fn();
 const mmSpeak = vi.fn();
@@ -37,6 +39,10 @@ vi.mock('./ttsCloudCacheService', () => ({
     // 真实实现是 async，总会返回 Promise；替身同步返回 undefined 会让后面的 .catch 抛错
     clearSentenceAudioMetadata: async (...args: unknown[]) => { clearMetadata(...args); },
     downloadByPath: (...args: unknown[]) => downloadByPath(...args),
+    // A4 孤儿自愈：哈希命中后补写 sentences 表登记
+    updateSentenceAudioPath: (...args: unknown[]) => updateAudioPath(...args),
+    // 桶清单：未设定返回值时返回 undefined，守卫按「用不上」回退到逐条探测
+    resolveUnregisteredAudio: (...args: unknown[]) => resolveUnregistered(...args),
     getAnyEngine: vi.fn(async () => null),
   },
 }));
@@ -132,6 +138,8 @@ vi.mock('./supabaseService', () => ({
 
 import { geminiService, CLOUD_AUDIO_BLOCKED_ERROR, CLOUD_AUDIO_PLAY_FAILED_ERROR, CLOUD_AUDIO_UNCONFIRMED_ERROR } from './geminiService';
 import { generateHashAudioPath, lookupCloudAudioPaths } from './cloudAudioPaths';
+import { supabaseService } from './supabaseService';
+import { forgetHashNotFound } from './ttsHashCandidates';
 
 const lookupPaths = vi.mocked(lookupCloudAudioPaths);
 
@@ -555,16 +563,19 @@ describe('播放守卫 › HEAD-blocked（第 4 项）', () => {
     expect(edgeSpeak).toHaveBeenCalledTimes(1);
   });
 
-  it('本地与云端都没有音频登记 → 无从确认，直接放行，不发任何下载/探测', async () => {
+  it('本地与云端都没有音频登记 → 发存在性探测（HEAD）确认没有后放行', async () => {
     localFindByEnglish.mockResolvedValue(null);
     cloudSingle.mockResolvedValue({ data: null, error: null });
+    // 登记查不到不等于文件不存在：按哈希候选探一次 Storage，全部确认不存在才放行
+    verifyDetailed.mockResolvedValue('notFound');
 
     const result = await geminiService.speak('Brand new sentence never generated');
 
     expect(result).toEqual({ success: true });
     expect(elSpeak).toHaveBeenCalledTimes(1);
+    // 不走完整下载管线，只发轻量 HEAD 探测（当前音色 × 全部模型 + MiniMax）
     expect(downloadDetailed).not.toHaveBeenCalled();
-    expect(verifyDetailed).not.toHaveBeenCalled();
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
   });
 
   it("本地 'pending' 占位符不是真实路径 → 不按它下载，改按哈希路径找；确认找不到则放行，不误拦截", async () => {
@@ -1021,14 +1032,149 @@ describe('登记路径拿不到 › 按哈希路径再找一遍（查询失败 /
     expect(clearMetadata).not.toHaveBeenCalled();
   });
 
-  it('云端明确查无此句（PGRST116）→ 行为不变：不发任何下载，直接放行', async () => {
+  it('云端明确查无此句（PGRST116）→ 发存在性探测（HEAD）确认没有后放行', async () => {
     cloudSingle.mockResolvedValue({ data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' } });
+    // 登记查不到不等于文件不存在：按哈希候选探一次 Storage（文件可能已上传、登记丢失或回写失败）
+    verifyDetailed.mockResolvedValue('notFound');
     // 换一句：上一条用例的拦截记忆按句子缓存 30 秒，同一句会直接命中记忆
     const result = await geminiService.speak('Sentence the cloud confirms absent');
 
     expect(result).toEqual({ success: true });
     expect(elSpeak).toHaveBeenCalledTimes(1);
     expect(downloadDetailed).not.toHaveBeenCalled();
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+  });
+});
+
+/**
+ * Phase B：没有任何可用登记路径时，按哈希候选探一次 Storage（孤儿文件兜底）。
+ *
+ * 覆盖「文件已上传、登记丢失/回写失败」：这类句子在 A 上线前会被判「没有」而重新生成扣费。
+ */
+describe('播放守卫 › Phase B 哈希兜底探测（登记为 none / 路径不可用）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useElevenLabs();
+    state.playerActivated = true;
+    playBlob.mockResolvedValue(undefined);
+    networkFailsEverything();
+    // 登记查不到（none）：本地没有、云端明确 0 行
+    localFindByEnglish.mockResolvedValue(null);
+    cloudSingle.mockResolvedValue({ data: null, error: null });
+    elSpeak.mockResolvedValue({ success: true });
+    edgeSpeak.mockResolvedValue({ success: true });
+    updateAudioPath.mockResolvedValue({ localOk: true, cloudOk: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('① 哈希命中 → 播放旧录音，合成接口 0 次', async () => {
+    const text = 'Orphan sentence whose registration was lost';
+    verifyDetailed.mockImplementation(async (path: string) => (
+      path === hashElPath(text) ? 'exists' : 'notFound'
+    ));
+    downloadByPath.mockResolvedValue(AUDIO);
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: true });
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(elFetch).not.toHaveBeenCalled();
+    // 轻量 HEAD 探测，不走完整下载管线
+    expect(downloadDetailed).not.toHaveBeenCalled();
+  });
+
+  it('② 全部 404 → 放行生成', async () => {
+    const text = 'Brand new sentence with no file anywhere';
+    verifyDetailed.mockResolvedValue('notFound');
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: true });
+    expect(elSpeak).toHaveBeenCalledTimes(1);
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+  });
+
+  it('③ 探测 unknown → 拦截，计费引擎不生成', async () => {
+    const text = 'Sentence whose hash probes cannot be confirmed';
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_UNCONFIRMED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(elFetch).not.toHaveBeenCalled();
+  });
+
+  it('④ 命中后触发登记补写（孤儿自愈），补写失败不阻断播放', async () => {
+    const text = 'Orphan sentence to be re-registered';
+    verifyDetailed.mockResolvedValue('exists');
+    downloadByPath.mockResolvedValue(AUDIO);
+    updateAudioPath.mockRejectedValue(new Error('registration write failed'));
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: true });
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(updateAudioPath).toHaveBeenCalledTimes(1);
+    expect(updateAudioPath.mock.calls[0][0]).toBe(text);
+    expect(updateAudioPath.mock.calls[0][4]).toBe(hashElPath(text));
+  });
+
+  it('⑤ 免费引擎跳过 Phase B（不存在重复扣费）', async () => {
+    state.settings.ttsEngine = 'edgeTts';
+    verifyDetailed.mockResolvedValue('unknown');
+
+    const result = await geminiService.speak('Edge TTS sentence never probed by hash');
+
+    expect(result).toEqual({ success: true });
+    expect(edgeSpeak).toHaveBeenCalledTimes(1);
+    expect(verifyDetailed).not.toHaveBeenCalled();
+  });
+
+  it('⑥ 未连接云端跳过 Phase B（本地模式没有可探测的 Storage）', async () => {
+    const client = supabaseService.client;
+    (supabaseService as { client: unknown }).client = null;
+    try {
+      const result = await geminiService.speak('Local only sentence skipped by hash probe');
+
+      expect(result).toEqual({ success: true });
+      expect(elSpeak).toHaveBeenCalledTimes(1);
+      expect(verifyDetailed).not.toHaveBeenCalled();
+    } finally {
+      (supabaseService as { client: unknown }).client = client;
+    }
+  });
+
+  it('⑦ 「已确认不存在」记忆命中 → 不重复探测', async () => {
+    const text = 'Sentence probed once then remembered as absent';
+    verifyDetailed.mockResolvedValue('notFound');
+
+    await geminiService.speak(text);
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+
+    const again = await geminiService.speak(text);
+
+    expect(again).toEqual({ success: true });
+    // 第二次直接放行，不再重发一轮探测
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+  });
+
+  it('⑧ 上传成功后记忆被清：同一句再次进入会重新探测', async () => {
+    const text = 'Sentence probed absent then uploaded';
+    verifyDetailed.mockResolvedValue('notFound');
+    await geminiService.speak(text);
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+
+    // 上传成功 / 登记写回成功会清掉「已确认不存在」记忆（真实实现里在 ttsCloudCacheService）
+    forgetHashNotFound(text);
+
+    await geminiService.speak(text);
+
+    expect(verifyDetailed).toHaveBeenCalledTimes(8);
   });
 });
 
@@ -1142,5 +1288,75 @@ describe('登记路径下载的预算（弱网）', () => {
     expect(playBlob).not.toHaveBeenCalled();
     expect(verifyDetailed).toHaveBeenCalledTimes(1);
     expect(elSpeak).not.toHaveBeenCalled();
+  });
+});
+
+describe('播放守卫 › 桶清单命中（登记为 none）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useElevenLabs();
+    state.playerActivated = true;
+    playBlob.mockResolvedValue(undefined);
+    networkFailsEverything();
+    localFindByEnglish.mockResolvedValue(null);
+    cloudSingle.mockResolvedValue({ data: null, error: null });
+    elSpeak.mockResolvedValue({ success: true });
+    updateAudioPath.mockResolvedValue({ localOk: true, cloudOk: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('① 索引 / 清单找到旧录音 → 下载播放，不调合成接口，也不做逐条探测', async () => {
+    const text = 'Sentence found through the reverse index';
+    const path = 'elevenlabs/v2/old-voice-recording.wav';
+    resolveUnregistered.mockResolvedValue({ status: 'found', path, engine: 'elevenlabs', voice: 'voice-old', modelId: 'eleven_v3' });
+    downloadByPath.mockResolvedValue(AUDIO);
+
+    const result = await geminiService.speak(text);
+
+    expect(result).toEqual({ success: true });
+    expect(playBlob).toHaveBeenCalledTimes(1);
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(verifyDetailed).not.toHaveBeenCalled();
+    // 候选参数覆盖全部已知音色 + 旧版格式
+    const [, opts] = resolveUnregistered.mock.calls[0] as [string, Record<string, unknown>];
+    expect(opts.includeLegacyV1).toBe(true);
+    expect(Array.isArray(opts.historicalElevenLabsVoiceIds)).toBe(true);
+    // 孤儿自愈：把命中的旧录音补写登记
+    expect(updateAudioPath).toHaveBeenCalledWith(text, 'voice-old', 'elevenlabs', 'eleven_v3', path);
+  });
+
+  it('② 索引 / 清单找到旧录音却取不回 → 拦截，计费引擎不生成', async () => {
+    resolveUnregistered.mockResolvedValue({ status: 'found', path: 'elevenlabs/v2/x.wav', engine: 'elevenlabs', voice: '' });
+    downloadByPath.mockResolvedValue(null);
+
+    const result = await geminiService.speak('Sentence whose old recording cannot be fetched');
+
+    expect(result).toEqual({ success: false, error: CLOUD_AUDIO_BLOCKED_ERROR });
+    expect(elSpeak).not.toHaveBeenCalled();
+    expect(playBlob).not.toHaveBeenCalled();
+  });
+
+  it('③ 索引与清单确认没有 → 继续原有的逐条探测（此处全部 404 → 放行）', async () => {
+    resolveUnregistered.mockResolvedValue({ status: 'none' });
+    verifyDetailed.mockResolvedValue('notFound');
+
+    const result = await geminiService.speak('Sentence the index says has no recording');
+
+    expect(result).toEqual({ success: true });
+    expect(verifyDetailed).toHaveBeenCalledTimes(4);
+    expect(elSpeak).toHaveBeenCalledTimes(1);
+  });
+
+  it('④ 索引 / 清单查询本身出错 → 不影响原有流程', async () => {
+    resolveUnregistered.mockRejectedValue(new Error('index down'));
+    verifyDetailed.mockResolvedValue('notFound');
+
+    const result = await geminiService.speak('Sentence while the index is broken');
+
+    expect(result).toEqual({ success: true });
+    expect(elSpeak).toHaveBeenCalledTimes(1);
   });
 });

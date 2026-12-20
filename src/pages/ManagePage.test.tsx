@@ -25,6 +25,8 @@ const { mockSentence } = vi.hoisted(() => ({
 const mockCheckDuplicate = vi.fn();
 const mockAddSentence = vi.fn();
 const mockGetSettings = vi.fn();
+/** L2 云端守卫替身：默认「没有录音」，用例可改成命中 / 抛异常 */
+const mockCheckCloudAudioExists = vi.fn(async (..._args: unknown[]): Promise<{ exists: boolean; error?: boolean; engine?: string; path?: string }> => ({ exists: false }));
 const mockMarkPending = vi.fn(async (..._args: unknown[]) => undefined);
 const mockFetchAudioBlob = vi.fn(async (..._args: unknown[]) => new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mpeg' }));
 /** 记录被传入的引擎，并按真实实现返回模型 ID */
@@ -47,6 +49,8 @@ vi.mock('../services/storage', () => ({
 
 vi.mock('../services/elevenLabsService', () => ({
   getModelIdForEngine: (engine: string) => mockGetModelIdForEngine(engine),
+  // 与真实实现保持一致：哈希兜底探测要把每个 ElevenLabs 模型的路径都算一遍
+  EL_MODEL_VARIANTS: ['eleven_v3', 'eleven_multilingual_v2', 'eleven_v4'],
   elevenLabsService: {
     getDefaultVoiceId: () => 'voice-el',
     fetchAudioBlob: (...args: unknown[]) => mockFetchAudioBlob(...args),
@@ -55,7 +59,7 @@ vi.mock('../services/elevenLabsService', () => ({
 
 vi.mock('../services/ttsCloudCacheService', () => ({
   ttsCloudCacheService: {
-    checkCloudAudioExists: vi.fn(async () => ({ exists: false })),
+    checkCloudAudioExists: (...args: unknown[]) => mockCheckCloudAudioExists(...args),
   },
 }));
 
@@ -135,6 +139,8 @@ describe('ManagePage 生成语音时的模型选择', () => {
     mockFetchAudioBlob.mockClear();
     mockGetModelIdForEngine.mockClear();
     mockMarkPending.mockClear();
+    mockCheckCloudAudioExists.mockReset();
+    mockCheckCloudAudioExists.mockResolvedValue({ exists: false });
   });
 
   it('设置选了 eleven_v4 时，合成请求带 model_id=eleven_v4', async () => {
@@ -182,6 +188,52 @@ describe('ManagePage 生成语音时的模型选择', () => {
     await waitFor(() => expect(mockFetchAudioBlob).toHaveBeenCalled());
     const call = mockFetchAudioBlob.mock.calls[0];
     expect(call[3]).toBe('eleven_multilingual_v2');
+  });
+
+  it('L2 守卫本身抛异常 → 拦截生成并弹提示（守卫出错不得静默放行）', async () => {
+    mockGetSettings.mockReturnValue({
+      ttsEngine: 'elevenlabs',
+      elevenLabsApiKey: 'sk_test',
+      elevenLabsVoiceId: 'voice-el',
+    });
+    mockCheckCloudAudioExists.mockRejectedValue(new Error('guard blew up'));
+
+    render(<ManagePage sentences={[mockSentence as unknown as Sentence]} onUpdate={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('generate-el'));
+
+    await waitFor(() => expect(within(screen.getByRole('alert')).getByText(
+      '已拦截生成：云端已有录音或无法确认，请刷新或稍后重试'
+    )).toBeInTheDocument());
+    expect(mockFetchAudioBlob).not.toHaveBeenCalled();
+  });
+
+  it('传入 hashProbe 且哈希路径命中云端已有录音 → 生成被拦截', async () => {
+    mockGetSettings.mockReturnValue({
+      ttsEngine: 'elevenlabs',
+      elevenLabsApiKey: 'sk_test',
+      elevenLabsVoiceId: 'voice-el',
+    });
+    mockCheckCloudAudioExists.mockResolvedValue({
+      exists: true,
+      engine: 'elevenlabs',
+      path: 'elevenlabs/v2/hash.wav',
+    });
+
+    render(<ManagePage sentences={[mockSentence as unknown as Sentence]} onUpdate={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('generate-el'));
+
+    await waitFor(() => expect(within(screen.getByRole('alert')).getByText(
+      /云端已有.*语音.*禁止重新生成/
+    )).toBeInTheDocument());
+    expect(mockFetchAudioBlob).not.toHaveBeenCalled();
+    // 守卫必须拿到哈希探测参数（当前音色 × 全部模型 + MiniMax）
+    const options = mockCheckCloudAudioExists.mock.calls[0][1] as { hashProbe?: Record<string, unknown> };
+    expect(options.hashProbe).toEqual(expect.objectContaining({
+      engine: 'elevenlabs',
+      modelId: 'eleven_v3',
+      elevenLabsVoiceId: 'voice-el',
+      modelIds: ['eleven_v3', 'eleven_multilingual_v2', 'eleven_v4'],
+    }));
   });
 });
 

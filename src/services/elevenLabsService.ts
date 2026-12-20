@@ -20,8 +20,10 @@
 import { elevenLabsCacheService } from './elevenLabsCacheService';
 import { ttsCloudCacheService } from './ttsCloudCacheService';
 import { CLOUD_AUDIO_PLAY_FAILED_ERROR } from './ttsGuardMessages';
+import type { HashCandidateOpts } from './ttsHashCandidates';
 import { BODY_READ_TIMEOUT_MS, CLOUD_DOWNLOAD_TIMEOUT_MS, createPhasedTimeout, runWithTimeoutSignal } from './ttsTimeout';
 import { DEFAULT_VOICES, RECOMMENDED_VOICE_IDS } from './elevenLabsVoices';
+import { rememberAccountElevenLabsVoices } from './ttsVoiceHistory';
 
 export interface ElevenLabsVoice {
   voice_id: string;
@@ -1013,6 +1015,10 @@ export const elevenLabsService = {
 
       if (voices.length > 0) {
         voicesCache = { voices, timestamp: Date.now() };
+        // 记下账号音色全集：检查「这句话是否已有语音」时，候选要覆盖这些音色
+        try {
+          rememberAccountElevenLabsVoices(voices.map(v => v.voice_id));
+        } catch { /* 记录失败只影响候选覆盖面，不影响音色列表本身 */ }
         return voices;
       }
 
@@ -1164,7 +1170,7 @@ export const elevenLabsService = {
     apiKey: string,
     voiceId: string,
     modelId?: string,
-    options?: { checkCloudFirst?: boolean; onTimeout?: () => void }
+    options?: { checkCloudFirst?: boolean; onTimeout?: () => void; hashProbe?: HashCandidateOpts }
   ): Promise<Blob | null> {
     if (!text || !text.trim()) return null;
     if (!apiKey || !apiKey.trim()) return null;
@@ -1177,7 +1183,11 @@ export const elevenLabsService = {
     // 播放路径(geminiService)不传该参数,行为完全不变,避免误伤
     if (options?.checkCloudFirst) {
       try {
-        const guard = await ttsCloudCacheService.checkCloudAudioExists(trimmedText);
+        // hashProbe 缺省时行为与改动前完全一致（向后兼容）
+        const guard = await ttsCloudCacheService.checkCloudAudioExists(
+          trimmedText,
+          options.hashProbe ? { hashProbe: options.hashProbe } : undefined
+        );
         // v3.1 第 5 项：无法确认(error) 与「已存在」同样拒绝生成——L2 通过后网络可能已变化
         if (guard.exists || guard.error) {
           if (guard.error) {
@@ -1187,7 +1197,11 @@ export const elevenLabsService = {
           }
           return null;
         }
-      } catch { /* fail-open,守卫失败不阻塞生成 */ }
+      } catch (err) {
+        // 守卫抛异常 = 无从确认云端状态：不再 fail-open（放行会给已有录音的句子再生成一遍并扣额度）
+        console.warn(`🔊 [ElevenLabs] 服务层守卫异常,拒绝生成 | [文本] ${trimmedText.slice(0, 30)}`, err instanceof Error ? err.message : String(err));
+        return null;
+      }
     }
 
     try {

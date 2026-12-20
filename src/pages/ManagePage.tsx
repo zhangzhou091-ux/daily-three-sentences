@@ -4,6 +4,7 @@ import { storageService } from '../services/storage';
 import { supabaseService } from '../services/supabaseService';
 import { sentenceAudioService } from '../services/sentenceAudioService';
 import { elevenLabsService, getModelIdForEngine } from '../services/elevenLabsService';
+import { buildFullHashProbeOpts } from '../services/ttsHashProbeOpts';
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
 import { generateUUID } from '../utils/uuid';
 import { getSafeTags } from '../utils/format';
@@ -14,6 +15,12 @@ import { SentenceList } from '../components/manage/SentenceList';
 import { Calendar } from '../components/calendar/Calendar';
 
 const BATCH_SIZE = 100;
+
+/**
+ * 拦截 / 无法确认的中性文案：L2 守卫抛异常、L3 服务层守卫返回 null 时共用。
+ * 两种成因（云端已有录音 / 状态无法确认）都不该再暗示「API Key 或网络有问题」。
+ */
+const GUARD_BLOCKED_MESSAGE = '已拦截生成：云端已有录音或无法确认，请刷新或稍后重试';
 
 /**
  * 修复 5(v2.1):弱网检测(Network Information API,仅 Chromium 系可用,iOS Safari 缺失时返回 false)。
@@ -288,12 +295,17 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       return;
     }
 
+    // settings 必须先读：L2 守卫的兜底检查需要当前音色 / 模型
+    const settings = storageService.getSettings();
+    // 候选覆盖全部已知音色 + 旧版格式：换音色后这句话的旧录音也要查得到
+    const hashProbeBase = await buildFullHashProbeOpts(settings);
+
     // L2 守卫:直查 supabase + 文件验证(防御本地元数据与云端不一致)
     // 修复 5(v2.1):弱网时跳过阶段 3 文件验证(其弱网下本就 fail-open,跳过等价且省一次请求)
     try {
       const guard = await ttsCloudCacheService.checkCloudAudioExists(
         sentence.english,
-        isWeakNetwork() ? { skipFileVerify: true } : undefined
+        { ...(isWeakNetwork() ? { skipFileVerify: true } : {}), hashProbe: hashProbeBase }
       );
       // v3.1 第 5 项：手动生成是用户在场的人工动作——云端状态「无法确认」(网络异常 / 文件探测失败)
       // 时明确阻止，而不是像旧版那样把「探测失败」当成「没有」而放行重复生成。
@@ -307,9 +319,13 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
         showToast(`⛔ 云端已有 ${existingEngine} 语音，禁止重新生成`, 'error');
         return;
       }
-    } catch { /* fail-open,守卫失败不阻塞生成 */ }
+    } catch {
+      // 守卫本身抛异常 = 无从确认云端状态：不再 fail-open 放行（放行会给已有录音的句子再生成一遍并扣额度）
+      console.warn('🔊 [ManagePage] L2 云端守卫异常，拦截生成');
+      showToast(GUARD_BLOCKED_MESSAGE, 'error');
+      return;
+    }
 
-    const settings = storageService.getSettings();
     const text = sentence.english.trim();
 
     try {
@@ -331,7 +347,11 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
         // 设置为非 EL 引擎时 getModelIdForEngine 回退 eleven_v3，与改动前行为一致。
         const modelId = getModelIdForEngine(settings.ttsEngine || 'elevenlabs');
         // L3 守卫:服务层兜底(防 L2 与 fetchAudioBlob 之间的竞态)
-        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, modelId, { checkCloudFirst: true, onTimeout });
+        blob = await elevenLabsService.fetchAudioBlob(text, apiKey, voiceId, modelId, {
+          checkCloudFirst: true,
+          onTimeout,
+          hashProbe: { ...hashProbeBase, modelId, elevenLabsVoiceId: voiceId },
+        });
       } else {
         const { minimaxTtsService } = await import('../services/minimaxTtsService');
         const apiKey = settings.minimaxApiKey || '';
@@ -340,7 +360,11 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
           return;
         }
         const voiceId = settings.minimaxVoiceId || minimaxTtsService.getDefaultVoiceId();
-        blob = await minimaxTtsService.fetchAudioBlob(text, apiKey, voiceId, undefined, { checkCloudFirst: true, onTimeout });
+        blob = await minimaxTtsService.fetchAudioBlob(text, apiKey, voiceId, undefined, {
+          checkCloudFirst: true,
+          onTimeout,
+          hashProbe: { ...hashProbeBase, minimaxVoiceId: voiceId },
+        });
       }
 
       if (blob) {
@@ -352,8 +376,8 @@ const ManagePage: React.FC<ManagePageProps> = ({ sentences, onUpdate }) => {
       } else if (timedOut) {
         showToast('网络慢，生成超时，请稍后重试', 'error');
       } else {
-        // L3 兜底拦截也会落到这里,极少数竞态下用户重试时 L2 会给出准确提示
-        showToast('语音生成失败，请检查 API Key 和网络连接', 'error');
+        // L3 兜底拦截也会落到这里（云端已有录音 / 状态无法确认），文案保持中性，不误导用户去查 API Key
+        showToast(GUARD_BLOCKED_MESSAGE, 'error');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '未知错误';

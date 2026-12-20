@@ -31,6 +31,8 @@ interface CacheRecord {
   audioData: ArrayBuffer;
   audioType: string;
   textPreview: string;
+  /** 文本指纹（全文小写哈希）：模糊层优先按它匹配；存量记录没有该字段时回退 textPreview */
+  textHash?: string;
   voiceId: string;
   modelId: string;
   createdAt: number;
@@ -65,7 +67,7 @@ const arrayBufferToBlob = (buffer: ArrayBuffer, type: string): Blob => {
 };
 
 const generateCacheKey = (text: string, voiceId: string, modelId: string): string => {
-  const raw = `${text.trim()}|${voiceId}|${modelId}`;
+  const raw = `${text.trim().toLowerCase()}|${voiceId}|${modelId}`;
   let hash = 5381;
   for (let i = 0; i < raw.length; i++) {
     hash = ((hash << 5) + hash) + raw.charCodeAt(i);
@@ -73,6 +75,28 @@ const generateCacheKey = (text: string, voiceId: string, modelId: string): strin
   }
   return `el_${Math.abs(hash).toString(36)}_${raw.length}`;
 };
+
+/**
+ * 文本指纹：与缓存键同族的 djb2，但加了独立前缀盐，避免与 generateCacheKey 的结果混淆。
+ * 只对文本（trim + 小写）计算，与音色 / 模型无关——模糊层用它判断「是不是同一句话」。
+ */
+const generateTextHash = (text: string): string => {
+  const raw = `el_tx|${text.trim().toLowerCase()}`;
+  let hash = 5381;
+  for (let i = 0; i < raw.length; i++) {
+    hash = ((hash << 5) + hash) + raw.charCodeAt(i);
+    hash = hash & hash;
+  }
+  return `th_${Math.abs(hash).toString(36)}_${raw.length}`;
+};
+
+/**
+ * 模糊层匹配条件（双条件）：
+ * - 新记录：指纹相等即命中（大小写、80 字截断都不再影响判定）；
+ * - 存量记录（没有 textHash）：回退按 textPreview 等值比较，行为与改动前一致。
+ */
+const matchesText = (r: CacheRecord, textHash: string, textPreview: string): boolean =>
+  r.textHash === textHash || (r.textHash === undefined && r.textPreview === textPreview);
 
 let dbInstance: IDBDatabase | null = null;
 let dbInitPromise: Promise<IDBDatabase> | null = null;
@@ -220,6 +244,7 @@ export const elevenLabsCacheService = {
         audioData,
         audioType: audioBlob.type || 'audio/mpeg',
         textPreview: text.trim().slice(0, 80),
+        textHash: generateTextHash(text),
         voiceId,
         modelId,
         createdAt: Date.now(),
@@ -412,6 +437,7 @@ export const elevenLabsCacheService = {
     try {
       const db = await getDB();
       const textPreview = text.trim().slice(0, 80);
+      const textHash = generateTextHash(text);
 
       return new Promise((resolve) => {
         const tx = db.transaction([STORE_NAME], 'readwrite');
@@ -420,7 +446,7 @@ export const elevenLabsCacheService = {
 
         getAllReq.onsuccess = () => {
           const records = getAllReq.result as CacheRecord[];
-          const toDelete = records.filter(r => r.textPreview === textPreview);
+          const toDelete = records.filter(r => matchesText(r, textHash, textPreview));
 
           for (const r of toDelete) {
             store.delete(r.key);
@@ -443,6 +469,7 @@ export const elevenLabsCacheService = {
     try {
       const db = await getDB();
       const textPreview = text.trim().slice(0, 80);
+      const textHash = generateTextHash(text);
 
       return new Promise((resolve) => {
         const tx = db.transaction([STORE_NAME], 'readwrite');
@@ -452,7 +479,7 @@ export const elevenLabsCacheService = {
         getAllReq.onsuccess = () => {
           const records = getAllReq.result as CacheRecord[];
           const matching = records
-            .filter(r => r.textPreview === textPreview && r.audioData && r.audioData instanceof ArrayBuffer && r.audioData.byteLength > 0)
+            .filter(r => matchesText(r, textHash, textPreview) && r.audioData && r.audioData instanceof ArrayBuffer && r.audioData.byteLength > 0)
             .sort((a, b) => (b.lastHitAt || b.createdAt) - (a.lastHitAt || a.createdAt));
 
           if (matching.length === 0) {

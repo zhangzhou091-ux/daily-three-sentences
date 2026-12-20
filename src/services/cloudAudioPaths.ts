@@ -11,6 +11,7 @@ import { supabaseService } from './supabaseService';
 import { dbService } from './dbService';
 import type { TTSEngineType } from './ttsCloudCacheService';
 import { runWithTimeoutSignal } from './ttsTimeout';
+import { escapeLikePattern } from '../utils/sqlLike';
 
 /** 云端登记查询的预算（毫秒），与下载同口径；超时按「无法确认」处理 */
 const LOOKUP_TIMEOUT_MS = 10000;
@@ -23,10 +24,12 @@ export type CloudAudioPathLookup =
 /** 真实存储路径：非空且不是本地占位符 'pending' */
 export const isRealAudioPath = (p: string | null | undefined): p is string => !!p && p !== 'pending';
 
-/** ilike 转义：文本里的 % 和 _ 是通配符，不转义会匹配到别的句子 */
-export const escapeLikePattern = (text: string): string => {
-  return text.replace(/[%_]/g, '\\$&');
-};
+/**
+ * ilike 转义：文本里的 % 和 _ 是通配符，不转义会匹配到别的句子。
+ * 实现下沉到 utils/sqlLike（supabaseService 也要用它，而本文件已依赖 supabaseService，直接互引会成环）。
+ * 这里 re-export，既有 import 路径保持有效。
+ */
+export { escapeLikePattern } from '../utils/sqlLike';
 
 export const generateStoragePath = (engine: TTSEngineType, cacheKey: string): string => {
   // elevenlabs 经尾部净化后输出 WAV，并加 v2 版本段使存量污染缓存失效（minimax 路径不变）
@@ -83,20 +86,25 @@ export const lookupCloudAudioPaths = async (text: string): Promise<CloudAudioPat
   if (!supabaseService.client) return { status: 'none' };
   const client = supabaseService.client;
 
+  // userName 为空时不做无过滤查询：那样的查询可能命中别人账号下同一句话的录音，
+  // 把「别人的路径」当成自己的登记。宁可归「无法确认」——计费引擎因此不生成。
+  if (!supabaseService.userName) {
+    console.warn(`🔊 [CloudAudioPaths] 未登录(缺 username)，云端登记无从确认 | [文本] ${trimmedText.slice(0, 30)}`);
+    return { status: 'unconfirmed' };
+  }
+
   try {
     // 预算 10 秒：原先网络断掉时要等包装器的 30 秒，响应头到了、数据卡住时没有上限。
     // 请求被中止时 PostgREST 返回 error.code !== 'PGRST116' 的结果 → 下面的判断归 unconfirmed
     const { data, error } = await runWithTimeoutSignal(LOOKUP_TIMEOUT_MS, async signal => {
-      const base = client
+      return await client
         .from('sentences')
         .select('tts_audio_path_el, tts_audio_path_mm')
         .ilike('english', escapeLikePattern(trimmedText))
         .limit(1)
-        .abortSignal(signal);
-      // 查询链返回的是「类 Promise」对象：回调写成 async 并 await 后再返回，类型才对
-      return supabaseService.userName
-        ? await base.eq('username', supabaseService.userName).single()
-        : await base.single();
+        .abortSignal(signal)
+        .eq('username', supabaseService.userName)
+        .single();
     });
 
     if (error && error.code !== 'PGRST116') {

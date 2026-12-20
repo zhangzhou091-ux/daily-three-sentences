@@ -8,6 +8,16 @@ import {
   isRealAudioPath,
 } from './cloudAudioPaths';
 import { CLOUD_DOWNLOAD_TIMEOUT_MS, CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, runWithTimeoutSignal } from './ttsTimeout';
+import {
+  buildHashCandidates,
+  hashCandidateKey,
+  isHashNotFoundRemembered,
+  rememberHashNotFound,
+  forgetHashNotFound,
+  type HashCandidateOpts,
+} from './ttsHashCandidates';
+import { getBucketSnapshot, invalidateBucketSnapshot } from './ttsBucketIndex';
+import { rememberUsedElevenLabsVoice } from './ttsVoiceHistory';
 
 export type TTSEngineType = 'elevenlabs' | 'minimax';
 
@@ -15,6 +25,8 @@ const BUCKET_NAME = 'tts-audio-cache';
 const MAX_UPLOAD_CONCURRENCY = 2;
 const MAX_UPLOAD_RETRIES = 2;
 const UPLOAD_RETRY_DELAY = 2000;
+/** 清除语音时逐条探测候选文件的总预算（仅在桶清单不可用时才会用到） */
+const DELETE_PROBE_TOTAL_MS = 20000;
 
 interface UploadTask {
   text: string;
@@ -93,6 +105,18 @@ let bucketEnsured: boolean | null = null;
 const isSupabaseReady = (): boolean => {
   return supabaseService.isReady && !!supabaseService.client;
 };
+
+/**
+ * 回退探测用的候选：只保留当前音色（与改动前逐条相同）。
+ * 历史音色与旧版格式的候选数量多，只交给桶清单做本地比对，不逐条发探测请求。
+ */
+const toCurrentVoiceOpts = (opts: HashCandidateOpts): HashCandidateOpts => ({
+  engine: opts.engine,
+  modelId: opts.modelId,
+  modelIds: opts.modelIds,
+  elevenLabsVoiceId: opts.elevenLabsVoiceId,
+  minimaxVoiceId: opts.minimaxVoiceId,
+});
 
 const isBucketNotFoundError = (errorMessage: string): boolean => {
   const lower = errorMessage.toLowerCase();
@@ -244,6 +268,12 @@ const executeUpload = async (task: UploadTask): Promise<void> => {
  */
 const handleMetadataWrite = async (task: UploadTask, storagePath: string): Promise<void> => {
   const { text, voice, engine, modelId, resolve, audioBlob } = task;
+  // 走到这里文件已成功上传：清掉这句话的「已确认不存在」记忆，
+  // 否则刚生成完的句子会被自己 30 秒前的记忆挡住（记忆只表示「探测时不存在」）
+  forgetHashNotFound(text.trim());
+  // 新文件已进桶：清单快照与「用过的音色」记录同步更新
+  invalidateBucketSnapshot();
+  if (engine === 'elevenlabs') rememberUsedElevenLabsVoice(voice);
   const { cloudOk } = await updateSentenceAudioPath(text, voice, engine, modelId, storagePath);
 
   if (cloudOk) {
@@ -308,6 +338,7 @@ const updateSentenceAudioPath = async (
   try {
     const now = Date.now();
     const escapedText = escapeLikePattern(trimmedText);
+
     const { error, count } = await client
       .from('sentences')
       .update({ [column]: storagePath, updatedat: now }, { count: 'exact' })
@@ -318,7 +349,6 @@ const updateSentenceAudioPath = async (
       console.warn(`🔊 [CloudCache] 更新云端音频路径失败 [${engine}]:`, error.message);
       return { localOk, cloudOk: false };
     }
-
     // 修复 1：count === 0 —— 句子行尚未被同步到云端表，update 未命中任何行。
     // 不报错但什么都没写，视为可重试失败（行稍后由 syncQueueService 同步，届时才能命中；
     // 否则 Storage 有文件、sentences 表无路径，形成跨设备孤儿）
@@ -328,6 +358,8 @@ const updateSentenceAudioPath = async (
     }
 
     console.log(`🔊 [CloudCache] 云端音频路径已更新到 sentences 表 | [${engine}] | [列] ${column} | [匹配行数] ${count ?? 'unknown'}`);
+    // 登记写回成功：清掉这句话的「已确认不存在」记忆——否则刚生成完的句子会被自己 30 秒前的记忆挡住
+    forgetHashNotFound(trimmedText);
     return { localOk, cloudOk: true };
   } catch (err) {
     console.warn(`🔊 [CloudCache] 更新云端音频路径异常:`, err instanceof Error ? err.message : String(err));
@@ -644,6 +676,7 @@ export const ttsCloudCacheService = {
       }
 
       console.log(`🔊 [CloudCache] 路径删除成功 | [path] ${storagePath}`);
+      invalidateBucketSnapshot();
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -652,7 +685,34 @@ export const ttsCloudCacheService = {
     }
   },
 
-  async deleteBySentence(sentence: { ttsAudioPathEl?: string; ttsAudioPathMm?: string }): Promise<{ el: boolean; mm: boolean }> {
+  /**
+   * A4 孤儿自愈：哈希命中文件后补写 sentences 表登记。
+   * 补写失败只记日志，不阻断播放。
+   */
+  async updateSentenceAudioPath(
+    text: string,
+    voice: string,
+    engine: TTSEngineType,
+    modelId: string,
+    storagePath: string
+  ): Promise<{ localOk: boolean; cloudOk: boolean }> {
+    return updateSentenceAudioPath(text, voice, engine, modelId, storagePath);
+  },
+
+  /**
+   * 清除句子的云端音频：登记路径 + 按哈希推算的全部候选路径。
+   * 对称删除的理由：登记丢失 / 回写失败时文件仍留在桶里，检查链会命中它，
+   * 用户「清除语音缓存」后将被永久拦住无法重新生成。删除范围必须与检查范围同宽。
+   *
+   * 候选文件的删除规则（宁可不删，不可误删）：
+   * - 桶清单可用：只删清单里确认存在的候选；
+   * - 桶清单不可用：逐条探测，确认存在才删；探测不出结果的一律不删。
+   * hashOpts 缺省时行为与改动前完全一致（只删登记路径）。
+   */
+  async deleteBySentence(
+    sentence: { english?: string; ttsAudioPathEl?: string; ttsAudioPathMm?: string },
+    hashOpts?: HashCandidateOpts
+  ): Promise<{ el: boolean; mm: boolean }> {
     const result = { el: false, mm: false };
 
     if (sentence.ttsAudioPathEl) {
@@ -660,6 +720,28 @@ export const ttsCloudCacheService = {
     }
     if (sentence.ttsAudioPathMm) {
       result.mm = await this.deleteByPath(sentence.ttsAudioPathMm);
+    }
+
+    const text = sentence.english?.trim();
+    if (text && hashOpts) {
+      const candidates = buildHashCandidates(text, hashOpts).filter(
+        c => c.path !== sentence.ttsAudioPathEl && c.path !== sentence.ttsAudioPathMm
+      );
+      const snapshot = await getBucketSnapshot();
+      const deadline = Date.now() + DELETE_PROBE_TOTAL_MS;
+      for (const candidate of candidates) {
+        if (snapshot.ok) {
+          if (!snapshot.paths.has(candidate.path)) continue;
+        } else {
+          // 清单不可用：逐条探测，超预算后停止（剩余文件留待下次清除，不影响已删部分）
+          if (Date.now() >= deadline) break;
+          const existence = await runWithTimeoutSignal(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, s =>
+            this.verifyFileExistsDetailed(candidate.path, s)
+          ).catch(() => 'unknown' as const);
+          if (existence !== 'exists') continue;
+        }
+        await this.deleteByPath(candidate.path).catch(() => false);
+      }
     }
 
     return result;
@@ -869,6 +951,45 @@ export const ttsCloudCacheService = {
   },
 
   /**
+   * 登记路径拿不到（或登记指向的文件已不存在）时，按桶清单找这句话的云端文件。
+   * 只做本地比对：先算出这句话在各已知音色下的可能路径，再去清单里查，不逐条发探测请求。
+   *
+   * - found       ：找到文件
+   * - none        ：清单里确认没有
+   * - unavailable ：清单用不上（拉取失败），调用方回退到原有的逐条 HEAD 探测，不得当作「没有」
+   */
+  async resolveUnregisteredAudio(
+    text: string,
+    hashProbe: HashCandidateOpts
+  ): Promise<
+    | { status: 'found'; path: string; engine: TTSEngineType; voice: string; modelId?: string }
+    | { status: 'none' }
+    | { status: 'unavailable' }
+  > {
+    const trimmedText = text?.trim();
+    if (!trimmedText) return { status: 'none' };
+
+    // 桶清单 + 全音色候选（本地比对）
+    const snapshot = await getBucketSnapshot();
+    if (snapshot.ok) {
+      for (const candidate of buildHashCandidates(trimmedText, hashProbe)) {
+        if (snapshot.paths.has(candidate.path)) {
+          return {
+            status: 'found',
+            path: candidate.path,
+            engine: candidate.engine,
+            voice: candidate.voice,
+            modelId: candidate.modelId,
+          };
+        }
+      }
+      return { status: 'none' };
+    }
+
+    return { status: 'unavailable' };
+  },
+
+  /**
    * 三阶段校验:supabase 是否已存在该句子的录音
    * 阶段1:本地 IndexedDB(无网络开销)
    * 阶段2:本地无记录时兜底直查 supabase sentences 表
@@ -881,10 +1002,12 @@ export const ttsCloudCacheService = {
    * 查不到登记、按路径也没找到录音,或下载失败后探测无法确认时,计费引擎同样不生成。
    *
    * @param options.skipFileVerify 弱网场景可传 true 跳过文件验证(仅查元数据)
+   * @param options.hashProbe 传入后，登记路径为空时按哈希候选探一次 Storage；
+   *                          缺省时行为与改动前完全一致（向后兼容）
    */
   async checkCloudAudioExists(
     text: string,
-    options?: { skipFileVerify?: boolean }
+    options?: { skipFileVerify?: boolean; hashProbe?: HashCandidateOpts }
   ): Promise<{ exists: boolean; error?: boolean; engine?: TTSEngineType; path?: string }> {
     const trimmedText = text?.trim();
     if (!trimmedText) return { exists: false };
@@ -904,6 +1027,47 @@ export const ttsCloudCacheService = {
     if (isRealAudioPath(cloudPathMm)) candidates.push({ path: cloudPathMm, engine: 'minimax' });
 
     if (candidates.length === 0) {
+      // 登记路径拿不到：文件可能已上传、登记丢失或回写失败。按哈希候选再探一次 Storage。
+      // 不传 hashProbe 时行为与改动前完全一致。
+      if (!options?.hashProbe) return { exists: false };
+
+      // 弱网：跳过哈希探测，但不降级为放行——探测不了就是「无法确认」
+      if (options.skipFileVerify === true) {
+        console.warn(`🔊 [CloudCache] 弱网跳过哈希探测，无法确认是否已有录音 | [文本] ${trimmedText.slice(0, 30)}`);
+        return { exists: false, error: true };
+      }
+      if (!supabaseService.client) return { exists: false };
+      if (!supabaseService.userName) return { exists: false, error: true };
+
+      // 先查桶清单（本地比对，不逐条探测）。
+      // 清单用不上时回退到下面原有的逐条 HEAD 探测，行为与改动前一致。
+      const resolved = await this.resolveUnregisteredAudio(trimmedText, options.hashProbe);
+      if (resolved.status === 'found') {
+        return { exists: true, engine: resolved.engine, path: resolved.path };
+      }
+      if (resolved.status === 'none') return { exists: false };
+
+      const memoKey = hashCandidateKey(trimmedText, options.hashProbe);
+      if (isHashNotFoundRemembered(memoKey)) return { exists: false };
+
+      let sawUnknown = false;
+      // 回退探测只用当前音色的候选（与改动前相同），历史音色的候选由上面的清单比对负责
+      for (const { path, engine } of buildHashCandidates(trimmedText, toCurrentVoiceOpts(options.hashProbe))) {
+        const existence = await runWithTimeoutSignal(CLOUD_EXISTENCE_PROBE_TIMEOUT_MS, s =>
+          this.verifyFileExistsDetailed(path, s)
+        ).catch(() => 'unknown' as const);
+        if (existence === 'exists') {
+          return { exists: true, engine, path };
+        }
+        if (existence === 'unknown') sawUnknown = true;
+      }
+
+      if (sawUnknown) {
+        console.warn(`🔊 [CloudCache] 哈希路径存在性无法确认 | [文本] ${trimmedText.slice(0, 30)}`);
+        return { exists: false, error: true };
+      }
+
+      rememberHashNotFound(memoKey);
       return { exists: false };
     }
 
@@ -913,9 +1077,15 @@ export const ttsCloudCacheService = {
       return { exists: true, engine: first.engine, path: first.path };
     }
 
-    // Supabase 未就绪时无从验证,保持旧行为(视作孤儿元数据,不标记 error)
-    if (!isSupabaseReady()) {
+    // Supabase 未就绪时无从验证。判据直读 client / userName（isSupabaseReady 三个条件互相蕴含，
+    // 无法区分「纯本地」和「连了但缺 username」）：
+    // - 没有 client：纯本地 / 未配置云端，保持旧行为（视作孤儿元数据，不标记 error）；
+    // - 有 client 但没有 userName：云端已连、状态却无法确认，标记 error 让管理页拦截生成。
+    if (!supabaseService.client) {
       return { exists: false };
+    }
+    if (!supabaseService.userName) {
+      return { exists: false, error: true };
     }
 
     // 阶段3:对元数据存在的文件做 Storage 存在性验证(防止孤儿元数据)
@@ -939,6 +1109,16 @@ export const ttsCloudCacheService = {
     if (sawUnknown) {
       console.warn(`🔊 [CloudCache] 文件存在性无法确认(网络异常) | [文本] ${trimmedText.slice(0, 30)}`);
       return { exists: false, error: true };
+    }
+
+    // 登记指向的文件已不存在，但这句话可能还有别的音色 / 别的引擎的文件：
+    // 继续按桶清单找一遍，有文件就仍然禁止生成。
+    // 清单用不上时保持原行为（按孤儿登记放行）。
+    if (options?.hashProbe) {
+      const resolved = await this.resolveUnregisteredAudio(trimmedText, options.hashProbe);
+      if (resolved.status === 'found') {
+        return { exists: true, engine: resolved.engine, path: resolved.path };
+      }
     }
 
     console.warn(`🔊 [CloudCache] 检测到孤儿元数据 | [文本] ${trimmedText.slice(0, 30)} | 路径: ${candidates.map(c => c.path).join(', ')}`);

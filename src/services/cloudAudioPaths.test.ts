@@ -19,36 +19,47 @@ vi.mock('./dbService', () => ({
   },
 }));
 
-vi.mock('./supabaseService', () => ({
-  supabaseService: {
+// vi.mock 工厂会被提升到模块顶部：可变状态必须放进 vi.hoisted
+const { supabaseState } = vi.hoisted(() => ({
+  supabaseState: {
     isReady: true,
-    userName: 'tester',
-    client: {
-      from: () => ({
-        select: () => ({
-          ilike: () => ({
-            limit: () => ({
-              abortSignal: (signal: AbortSignal) => {
-                abortSignal(signal);
-                return { eq: () => ({ single: () => cloudSingle(signal) }) };
-              },
-            }),
-          }),
-        }),
-      }),
-    },
+    userName: 'tester' as string,
+    client: null as unknown,
   },
 }));
 
+vi.mock('./supabaseService', () => ({
+  supabaseService: supabaseState,
+}));
+
 import { lookupCloudAudioPaths } from './cloudAudioPaths';
+import { supabaseService } from './supabaseService';
 
 const TEXT = 'Hello world';
 const LOOKUP_TIMEOUT_MS = 10000;
+
+const makeSupabaseClient = () => ({
+  from: () => ({
+    select: () => ({
+      ilike: () => ({
+        limit: () => ({
+          abortSignal: (signal: AbortSignal) => {
+            abortSignal(signal);
+            return { eq: () => ({ single: () => cloudSingle(signal) }) };
+          },
+        }),
+      }),
+    }),
+  }),
+});
 
 describe('lookupCloudAudioPaths：云端登记查询的预算', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localFindByEnglish.mockResolvedValue(null);
+    supabaseState.isReady = true;
+    supabaseState.userName = 'tester';
+    supabaseState.client = makeSupabaseClient();
   });
 
   afterEach(() => {
@@ -109,5 +120,24 @@ describe('lookupCloudAudioPaths：云端登记查询的预算', () => {
     await pending;
     expect(outcome).toEqual({ status: 'unconfirmed' });
     expect(settledAt).toBe(LOOKUP_TIMEOUT_MS);
+  });
+
+  it('userName 为空 → 不做无过滤查询，直接「无法确认」', async () => {
+    // 不带 username 过滤的查询可能命中别人账号下同一句话的录音
+    supabaseState.userName = '';
+    cloudSingle.mockResolvedValue({ data: { tts_audio_path_el: 'elevenlabs/v2/other.wav', tts_audio_path_mm: null }, error: null });
+
+    expect(await lookupCloudAudioPaths(TEXT)).toEqual({ status: 'unconfirmed' });
+    // 一个查询都不许发
+    expect(cloudSingle).not.toHaveBeenCalled();
+    expect(abortSignal).not.toHaveBeenCalled();
+  });
+
+  it('userName 为空且本地有登记 → 仍按本地登记返回 found（本地命中不受影响）', async () => {
+    supabaseState.userName = '';
+    localFindByEnglish.mockResolvedValue({ ttsAudioPathEl: 'elevenlabs/v2/local.wav', ttsAudioPathMm: null });
+
+    expect(await lookupCloudAudioPaths(TEXT)).toEqual({ status: 'found', pathEl: 'elevenlabs/v2/local.wav', pathMm: null });
+    expect(cloudSingle).not.toHaveBeenCalled();
   });
 });
