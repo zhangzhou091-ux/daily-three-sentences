@@ -10,6 +10,12 @@ import { RECOMMENDED_VOICE_IDS } from '../services/elevenLabsVoices';
 import { minimaxTtsService, MiniMaxVoice } from '../services/minimaxTtsService';
 import { edgeTtsService, POPULAR_VOICES as EdgePopularVoices } from '../services/edgeTtsService';
 import { ttsCloudCacheService } from '../services/ttsCloudCacheService';
+import {
+  backupExportService,
+  BackupExportError,
+  BackupExportResult,
+  BackupProgress,
+} from '../services/backupExportService';
 import { TTSEngine, UserSettings } from '../types';
 import EnvCheckPanel from '../components/EnvCheckPanel';
 import DiagnosticsPanel from '../components/DiagnosticsPanel';
@@ -44,12 +50,20 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
   const [showMiniMaxKey, setShowMiniMaxKey] = useState(false);
   const [cloudCacheStats, setCloudCacheStats] = useState<Awaited<ReturnType<typeof ttsCloudCacheService.getStats>> | null>(null);
   const [cloudCacheLoading, setCloudCacheLoading] = useState(false);
+  // 备份导出状态。导出是低频手动操作，用独立 state 而非全局 message，
+  // 避免与页面顶部 3 秒自动消失的提示互相覆盖。
+  const [exportingFormat, setExportingFormat] = useState<'json' | 'xlsx' | null>(null);
+  const [exportProgress, setExportProgress] = useState<string>('');
+  const [exportResult, setExportResult] = useState<BackupExportResult | null>(null);
+  const [exportError, setExportError] = useState<{ text: string; hint: string } | null>(null);
   const isSyncingRef = useRef(false);
   const isResettingRef = useRef(false);
   const prevUserNameRef = useRef<string>(settings.userName);
   const clearConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearDataAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
+  // 备份导出：ref 守卫防重复点击（两个按钮共用一把锁，避免并发导出互相干扰）
+  const isExportingRef = useRef(false);
 
   const isSyncing = syncQueueStatus.isSyncing;
 
@@ -406,6 +420,50 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
     
     supabaseService.clearConfig();
     window.location.reload();
+  };
+
+  // 备份导出（纯只读）。两个按钮共用 isExportingRef 锁，避免并发导出。
+  const handleExportBackup = async (format: 'json' | 'xlsx') => {
+    if (isExportingRef.current) return;
+    isExportingRef.current = true;
+    setExportingFormat(format);
+    setExportError(null);
+    setExportResult(null);
+    setExportProgress('正在连接云端…');
+
+    try {
+      const onProgress = (p: BackupProgress) => {
+        if (!isMountedRef.current) return;
+        setExportProgress(
+          `正在拉取 ${p.table}：第 ${p.page} 页，已获取 ${p.fetched} / ${p.expected} 条`
+        );
+      };
+
+      const result =
+        format === 'json'
+          ? await backupExportService.exportJson(onProgress)
+          : await backupExportService.exportExcel(onProgress);
+
+      if (!isMountedRef.current) return;
+      setExportResult(result);
+      setMessage({ text: `备份已导出：${result.filename}`, type: 'success' });
+    } catch (error: unknown) {
+      if (!isMountedRef.current) return;
+      if (error instanceof BackupExportError) {
+        setExportError({ text: error.message, hint: error.hint });
+      } else {
+        const text = error instanceof Error ? error.message : '未知错误';
+        setExportError({ text: `导出失败：${text}`, hint: '' });
+      }
+      // 失败时不产出任何文件（服务层保证），这里只负责把原因说清楚
+      setMessage({ text: '备份导出失败，未生成任何文件', type: 'error' });
+    } finally {
+      isExportingRef.current = false;
+      if (isMountedRef.current) {
+        setExportingFormat(null);
+        setExportProgress('');
+      }
+    }
   };
 
   return (
@@ -1084,6 +1142,70 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
             <div className="space-y-2">
               <h3 className="text-[11px] font-black text-gray-600 uppercase tracking-[0.2em] ml-2">云同步配置</h3>
               <SupabaseConfigPanel onConfigSuccess={handleConfigSuccess} onConfigError={handleConfigError} />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 数据备份（只读导出） */}
+      <div className="space-y-2">
+        <h3 className="text-[11px] font-black text-gray-600 uppercase tracking-[0.2em] ml-2">数据备份</h3>
+        <div className="apple-card p-6 space-y-4">
+          <div>
+            <h4 className="text-sm font-black text-gray-700 uppercase tracking-tight">导出云端数据备份</h4>
+            <p className="text-[10px] text-gray-600 font-medium mt-1 leading-relaxed max-w-2xl">
+              从 Supabase 只读拉取全部句子（含学习进度与 FSRS 参数）与统计数据，导出到本地文件。
+              不含音频、临时同步信号与性能日志。导出不会修改云端或本地任何数据。
+            </p>
+          </div>
+
+          {!isSyncReady && (
+            <p className="text-[10px] text-gray-500 font-medium leading-relaxed">
+              需先完成云同步配置后才能导出备份。
+            </p>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-3">
+            <button
+              onClick={() => handleExportBackup('json')}
+              disabled={!isSyncReady || exportingFormat !== null}
+              className="bg-blue-500 text-white px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg shadow-blue-200 active:scale-95 transition-all whitespace-nowrap hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {exportingFormat === 'json' ? '导出中…' : '导出 JSON 备份'}
+            </button>
+            <button
+              onClick={() => handleExportBackup('xlsx')}
+              disabled={!isSyncReady || exportingFormat !== null}
+              className="bg-gray-100 text-gray-700 px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest active:scale-95 transition-all whitespace-nowrap hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {exportingFormat === 'xlsx' ? '导出中…' : '导出 Excel 备份'}
+            </button>
+          </div>
+
+          <p className="text-[10px] text-gray-500 font-medium leading-relaxed">
+            JSON 为权威备份（保留字段类型与空值）。Excel 仅供查看，不能用于恢复数据。
+          </p>
+
+          {exportingFormat && exportProgress && (
+            <p className="text-[10px] text-blue-500 font-bold leading-relaxed">{exportProgress}</p>
+          )}
+
+          {exportError && (
+            <div className="bg-red-50 rounded-xl p-3 space-y-1">
+              <p className="text-xs text-red-600 font-bold">{exportError.text}</p>
+              {exportError.hint && (
+                <p className="text-[10px] text-red-500 font-medium leading-relaxed">{exportError.hint}</p>
+              )}
+            </div>
+          )}
+
+          {exportResult && (
+            <div className="bg-green-50 rounded-xl p-3 space-y-1">
+              <p className="text-xs text-green-600 font-bold">已导出：{exportResult.filename}</p>
+              <p className="text-[10px] text-green-600 font-medium leading-relaxed">
+                句子 {exportResult.sentenceCount} 条 · 统计 {exportResult.statsCount} 条 ·{' '}
+                {(exportResult.byteSize / 1024).toFixed(1)} KB
+              </p>
             </div>
           )}
         </div>
