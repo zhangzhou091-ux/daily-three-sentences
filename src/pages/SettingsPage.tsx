@@ -533,8 +533,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
                   className="text-sm font-bold text-gray-900 bg-gray-50 rounded-xl px-4 py-3 border-none focus:ring-2 focus:ring-blue-100 w-full cursor-pointer"
                   disabled={loading}
                 >
-                  <option value="elevenlabs">ElevenLabs (最高质量，缓存后不消耗额度)</option>
-                  <option value="eleven_multilingual_v2">ElevenLabs Multilingual V2 (更稳定的多语言模型)</option>
                   <option value="eleven_v4">ElevenLabs v4 (最新旗舰模型，90+ 语言)</option>
                   <option value="minimax">MiniMax (直连 API，高质量多语言)</option>
                   <option value="edgeTts">EdgeTTS (微软免费语音，无需密钥)</option>

@@ -555,7 +555,8 @@ const runAudioProbe = async (
       },
       {
         text: testText,
-        model_id: elevenLabsService.getDefaultModel(),
+        // 跟随设置里选的引擎：与设置页「验证」和实际合成用同一个模型，避免选了 v4 却测 v3
+        model_id: getModelIdForEngine(settings.ttsEngine || 'elevenlabs'),
       }
     );
     results.push(elResult);
