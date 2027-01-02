@@ -333,7 +333,7 @@ const MainLayout: React.FC = () => {
               </ErrorBoundary>
             );
             case 'achievements': return <AchievementPage sentences={sentences} />;
-            case 'settings': return <SettingsPage sentencesCount={sentences.length} onConfigUpdate={refreshSentences} />;
+            case 'settings': return <SettingsPage onConfigUpdate={refreshSentences} />;
             default: return <StudyPage sentences={sentences} onUpdate={refreshSentences} />;
           }
         })()}

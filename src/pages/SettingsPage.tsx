@@ -25,17 +25,17 @@ import SupabaseConfigPanel from '../components/SupabaseConfigPanel';
 const MESSAGE_DURATION = 3000;
 
 interface SettingsPageProps {
-  sentencesCount: number;
   onConfigUpdate?: () => void;
 }
 
-const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpdate }) => {
+const SettingsPage: React.FC<SettingsPageProps> = ({ onConfigUpdate }) => {
   const [settings, setSettings] = useState<UserSettings>(storageService.getSettings());
   const [isSyncReady, setIsSyncReady] = useState(supabaseService.isReady);
-  const [loading, setLoading] = useState<boolean>(false);
+  // 原为 useState。唯一写入点随「重置所有数据」一起删除后恒为 false，
+  // 保留常量以维持各处 disabled={loading} 的既有行为不变。
+  const loading = false;
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [syncQueueStatus, setSyncQueueStatus] = useState(syncQueueService.getQueueStatus());
-  const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [webSpeechVoices, setWebSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [testVoiceName, setTestVoiceName] = useState<string>('');
   const [elevenLabsVoices, setElevenLabsVoices] = useState<ElevenLabsVoice[]>(elevenLabsService.getPopularVoices());
@@ -57,10 +57,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
   const [exportResult, setExportResult] = useState<BackupExportResult | null>(null);
   const [exportError, setExportError] = useState<{ text: string; hint: string } | null>(null);
   const isSyncingRef = useRef(false);
-  const isResettingRef = useRef(false);
   const prevUserNameRef = useRef<string>(settings.userName);
-  const clearConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearDataAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   // 备份导出：ref 守卫防重复点击（两个按钮共用一把锁，避免并发导出互相干扰）
   const isExportingRef = useRef(false);
@@ -162,10 +159,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
   useEffect(() => {
     return () => {
       isMountedRef.current = false;
-      if (clearDataAbortRef.current) {
-        clearDataAbortRef.current.abort();
-        clearDataAbortRef.current = null;
-      }
     };
   }, []);
 
@@ -240,15 +233,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
     }
   }, [message]);
 
-  useEffect(() => {
-    return () => {
-      if (clearConfirmTimerRef.current) {
-        clearTimeout(clearConfirmTimerRef.current);
-      }
-      debouncedSyncUserName.cancel();
-    };
-  }, [debouncedSyncUserName]);
-
   // 配置成功回调
   const handleConfigSuccess = useCallback(() => {
     setMessage({ text: '✅ Supabase配置成功！', type: 'success' });
@@ -259,119 +243,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
   const handleConfigError = useCallback((errorMessage: string) => {
     setMessage({ text: errorMessage, type: 'error' });
   }, []);
-
-  // 清空数据
-  const handleClearAllData = async () => {
-    if (showClearConfirm) {
-      if (clearConfirmTimerRef.current) {
-        clearTimeout(clearConfirmTimerRef.current);
-        clearConfirmTimerRef.current = null;
-      }
-      
-      if (isResettingRef.current) {
-        return;
-      }
-      isResettingRef.current = true;
-      
-      const MAX_WAIT_MS = 10000;
-      const CHECK_INTERVAL_MS = 100;
-      const startTime = Date.now();
-      clearDataAbortRef.current = new AbortController();
-      const waitAbortController = clearDataAbortRef.current;
-      
-      const waitForSyncComplete = async (): Promise<'completed' | 'timeout' | 'aborted'> => {
-        while (Date.now() - startTime < MAX_WAIT_MS) {
-          if (waitAbortController.signal.aborted) {
-            return 'aborted';
-          }
-          
-          const status = syncQueueService.getQueueStatus();
-          
-          if (!status.isSyncing && status.pendingCount === 0) {
-            return 'completed';
-          }
-          
-          await new Promise(resolve => setTimeout(resolve, CHECK_INTERVAL_MS));
-        }
-        
-        return 'timeout';
-      };
-      
-      if (isSyncing || syncQueueService.getQueueStatus().pendingCount > 0) {
-        setMessage({ text: '正在等待同步完成...', type: 'info' });
-        
-        const waitResult = await waitForSyncComplete();
-        
-        if (waitResult === 'aborted') {
-          isResettingRef.current = false;
-          setShowClearConfirm(false);
-          setMessage(null);
-          return;
-        }
-        
-        if (waitResult === 'timeout') {
-          const currentStatus = syncQueueService.getQueueStatus();
-          const pendingInfo = currentStatus.pendingCount > 0 
-            ? `\n待同步操作：${currentStatus.pendingCount} 个` 
-            : '';
-          
-          const confirmForce = window.confirm(
-            `等待同步超时（${MAX_WAIT_MS / 1000}秒）。${pendingInfo}\n强制清空可能导致数据不一致。\n\n确定要强制清空吗？`
-          );
-          if (!confirmForce) {
-            isResettingRef.current = false;
-            setShowClearConfirm(false);
-            setMessage(null);
-            return;
-          }
-        }
-      }
-      
-      const currentQueueStatus = syncQueueService.getQueueStatus();
-      if (currentQueueStatus.pendingCount > 0) {
-        const confirmForce = window.confirm(
-          `当前有 ${currentQueueStatus.pendingCount} 个操作待同步。强制清空将丢失这些数据。\n\n确定要强制清空吗？`
-        );
-        if (!confirmForce) {
-          isResettingRef.current = false;
-          setShowClearConfirm(false);
-          setMessage(null);
-          return;
-        }
-      }
-      
-      waitAbortController.abort();
-      
-      syncQueueService.clearAll();
-      
-      setLoading(true);
-      try {
-        await storageService.clearAllData();
-        supabaseService.clearConfig();
-        syncQueueService.clearAll();
-        setSettings(storageService.getSettings());
-        const finalStatus = syncQueueService.getQueueStatus();
-        setSyncQueueStatus(finalStatus);
-        setMessage({ text: '已成功清空所有本地数据', type: 'success' });
-        setShowClearConfirm(false);
-        onConfigUpdate?.();
-      } catch (error: unknown) {
-        console.error('清空数据失败:', error);
-        const errorMessage = error instanceof Error ? error.message : '未知错误';
-        setMessage({ text: `清空失败：${errorMessage}`, type: 'error' });
-        setShowClearConfirm(false);
-      } finally {
-        setLoading(false);
-        isResettingRef.current = false;
-        clearDataAbortRef.current = null;
-      }
-    } else {
-      setShowClearConfirm(true);
-      clearConfirmTimerRef.current = setTimeout(() => {
-        setShowClearConfirm(false);
-      }, 3000);
-    }
-  };
 
   const handleDisconnectSync = () => {
     const confirmed = window.confirm(
@@ -1227,35 +1098,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ sentencesCount, onConfigUpd
               className="bg-gray-500 text-white px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg shadow-gray-200 active:scale-95 transition-all whitespace-nowrap hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               重置配置
-            </button>
-        </div>
-      </div>
-
-      {/* Danger Zone */}
-      <div className="space-y-2">
-        <h3 className="text-[11px] font-black text-red-400 uppercase tracking-[0.2em] ml-2">危险区域</h3>
-        <div className="apple-card p-6 border border-red-100 bg-red-50/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h4 className="text-sm font-black text-red-600 uppercase tracking-tight">重置所有数据</h4>
-              <p className="text-[10px] text-red-400 font-medium mt-1 leading-relaxed max-w-md">
-                永久删除本地所有句子（共 {sentencesCount} 条）、学习统计和设置。
-              </p>
-              {showClearConfirm && (
-                <p className="text-xs text-red-600 font-bold mt-2 animate-in fade-in duration-300">
-                  ⚠️ 再次点击确认删除，3秒后自动取消
-                </p>
-              )}
-            </div>
-            <button 
-              onClick={handleClearAllData}
-              disabled={loading}
-              className={`px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest shadow-lg active:scale-95 transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${
-                showClearConfirm 
-                  ? 'bg-red-600 text-white hover:bg-red-700 animate-pulse' 
-                  : 'bg-red-500 text-white shadow-red-200 hover:bg-red-600'
-              }`}
-            >
-              {showClearConfirm ? '⚠️ 确认清空？' : '清空数据'}
             </button>
         </div>
       </div>
